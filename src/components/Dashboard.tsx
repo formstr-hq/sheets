@@ -559,6 +559,10 @@ export function Dashboard() {
           </div>
         )}
 
+        <button type="button" className="fab-new" onClick={() => setNewOpen(true)}>
+          <Plus size={20} /> New sheet
+        </button>
+
         <footer className="dashboard-footer">
           <LogoMark size={18} />
           <span>Encrypted with NIP-44 · Keys stay on your device</span>

@@ -215,6 +215,8 @@ export function BigSheetView({
   const [calculating, setCalculating] = useState<string | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<Grid | null>(null);
+  /** Focused inside a tap so a phone opens its keyboard; the cell editor takes the focus over once it renders. */
+  const keyboardRef = useRef<HTMLInputElement>(null);
   /** Set by Escape so the blur that follows the input unmounting does not save the edit. */
   const cancelled = useRef(false);
   /** The cells of the last copy, so pasting them keeps formulas and formats. */
@@ -350,6 +352,8 @@ export function BigSheetView({
         if (!live.current.canEdit || !store.isLoaded(live.current.tab, cell.row)) return;
         const existing = store.cell(live.current.tab, cell.row, cell.col);
         const initial = text ?? (existing?.formula ? `=${existing.formula.replace(/^=/, "")}` : shown(existing));
+        // iOS opens the keyboard only for a focus made during the tap itself, not the editor's autoFocus a render later.
+        if (text === undefined && window.matchMedia("(pointer: coarse)").matches) keyboardRef.current?.focus({ preventScroll: true });
         cancelled.current = false;
         setEditing({ row: cell.row, col: cell.col, text: initial });
       },
@@ -1332,7 +1336,7 @@ export function BigSheetView({
         </span>
         <button
           type="button"
-          className="big-sheet-calc"
+          className="big-sheet-calc big-sheet-calc-mode"
           title={manualCalc ? "Manual calculation: formulas update only when you recalculate (F9). Click to switch to automatic." : "Automatic calculation. Click to switch to manual."}
           onClick={() => setManualCalc((on) => !on)}
         >
@@ -1357,11 +1361,11 @@ export function BigSheetView({
         <span className="big-sheet-note">
           {calculating ?? (store.tabs[tab].layout.filter && !selectedCell?.comment ? `Filter on column ${columnName(store.tabs[tab].layout.filter.col)} ${store.tabs[tab].layout.filter.summary} · ${store.tabs[tab].layout.filter.hidden.length.toLocaleString()} rows hidden` : selectedCell?.comment ? `💬 ${selectedCell.comment}` : totals || `${rows.toLocaleString()} rows${store.inMemory ? "" : " · large sheet mode"}${canEdit ? "" : " · read-only"}`)}
         </span>
-        <button type="button" className="big-sheet-calc" disabled={!!calculating} onClick={() => void downloadXlsx()} title="Download every tab as an .xlsx file">
+        <button type="button" className="big-sheet-calc big-sheet-download" disabled={!!calculating} onClick={() => void downloadXlsx()} title="Download every tab as an .xlsx file">
           Download .xlsx
         </button>
         {canEdit && (
-          <button type="button" className="btn btn-primary btn-sm" disabled={saving || !!host?.saving || !store.hasChanges} onClick={() => void save()}>
+          <button type="button" className={`btn btn-primary btn-sm big-sheet-save${store.hasChanges ? "" : " is-clean"}`} disabled={saving || !!host?.saving || !store.hasChanges} onClick={() => void save()}>
             {saving || host?.saving ? <Loader2 size={14} className="spin" /> : <Save size={14} />}
             {store.hasChanges ? (store.inMemory || store.dirtyCount === 0 ? "Save" : `Save ${store.dirtyCount} changed chunk${store.dirtyCount === 1 ? "" : "s"}`) : "Saved"}
           </button>
@@ -1486,6 +1490,7 @@ export function BigSheetView({
       )}
       <div className="big-sheet-scroll big-sheet-canvas">
         <div ref={hostRef} className="big-sheet-host" />
+        <input ref={keyboardRef} className="big-keyboard-keeper" aria-hidden="true" tabIndex={-1} />
         {editing && editRect && help && (
           <div className="big-help" style={{ top: Math.max(0, editRect.y - 30), left: editRect.x }} role="status">
             <b>{help.name}</b>(
