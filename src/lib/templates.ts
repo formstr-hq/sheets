@@ -5,11 +5,11 @@ import type { SheetDocument, SheetTemplate } from "./types";
 import type { FormstrCell } from "./sheetData";
 import { fortuneSheetsToWorkbook } from "./workbook";
 
-const INK = "#141719";
-const PAPER = "#FAF8F5";
-const MUTED = "#6B6560";
-const LINE = "#E7E1D8";
-const EMBER = "#FF5A36";
+const INK = "#0B0B0C";
+const PAPER = "#FFFFFF";
+const MUTED = "#686865";
+const LINE = "#E4E4E2";
+const EMBER = "#E5484D";
 
 function text(value: string, extra: Partial<Cell> = {}): Cell {
   return {
@@ -76,7 +76,7 @@ function dateFormula(year: number, month: number, day: number): Cell {
 
 function headerCell(value: string, align: 0 | 1 | 2 = 1): Cell {
   return text(value, {
-    bg: "#F3EFE8",
+    bg: "#F0F0EF",
     fc: "#57534E",
     bl: 1,
     fs: 10,
@@ -340,7 +340,7 @@ function budgetDocument(title: string): SheetDocument {
         },
       ];
     }),
-    { r: 9, c: 0, cell: text("Total", { bl: 1, bg: "#F3EFE8" }) },
+    { r: 9, c: 0, cell: text("Total", { bl: 1, bg: "#F0F0EF" }) },
     {
       r: 9,
       c: 1,

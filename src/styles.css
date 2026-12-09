@@ -1,18 +1,18 @@
 :root {
-  --bg: #f7f4ef;
-  --surface: #fffdf9;
-  --surface-2: #f0ebe3;
-  --surface-3: #e8e1d7;
-  --ink: #16181a;
-  --ink-2: #2d3032;
-  --muted: #6f6a63;
-  --muted-2: #918a80;
-  --line: #e3ddd3;
-  --line-strong: #d2c9bc;
-  --ember: #ff5a36;
-  --ember-hover: #ec4723;
-  --ember-soft: #fff0ea;
-  --ember-border: #ffd1c3;
+  --bg: #f4f4f3;
+  --surface: #ffffff;
+  --surface-2: #f0f0ef;
+  --surface-3: #e8e8e6;
+  --ink: #0b0b0c;
+  --ink-2: #2a2a2a;
+  --muted: #686865;
+  --muted-2: #9a9a97;
+  --line: #e4e4e2;
+  --line-strong: #d8d8d6;
+  --ember: #e5484d;
+  --ember-hover: #d13a3f;
+  --ember-soft: #fdeced;
+  --ember-border: #f6c6c8;
   --green: #168a4b;
   --green-soft: #e8f7ee;
   --amber: #a15c00;
@@ -23,14 +23,16 @@
   --blue-soft: #ebf2ff;
   --violet: #6d45c8;
   --violet-soft: #f1ebff;
-  --shadow-sm: 0 1px 2px rgba(22, 24, 26, 0.06), 0 6px 16px rgba(22, 24, 26, 0.04);
-  --shadow-md: 0 12px 32px rgba(22, 24, 26, 0.11), 0 2px 8px rgba(22, 24, 26, 0.06);
-  --shadow-lg: 0 30px 80px rgba(22, 24, 26, 0.22), 0 8px 24px rgba(22, 24, 26, 0.1);
+  --shadow-sm: 0 1px 2px rgba(11, 11, 12, 0.06), 0 6px 16px rgba(11, 11, 12, 0.04);
+  --shadow-md: 0 12px 32px rgba(11, 11, 12, 0.11), 0 2px 8px rgba(11, 11, 12, 0.06);
+  --shadow-lg: 0 30px 80px rgba(11, 11, 12, 0.22), 0 8px 24px rgba(11, 11, 12, 0.1);
   --radius-sm: 8px;
   --radius: 12px;
   --radius-lg: 18px;
   --font: "Inter", "Inter Tight", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --mono: "SFMono-Regular", ui-monospace, "Cascadia Code", "Roboto Mono", Menlo, monospace;
+  /* Formstr palette, shared with Calendar and Nail ("calm paper, loud ink"): neutral greys, ink, and Formstr red.
+     The accent keeps its old name, --ember. */
   /* Notches and home indicators (index.html sets viewport-fit=cover; the native app draws edge to edge). */
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
@@ -40,20 +42,20 @@
 }
 
 [data-theme="dark"] {
-  --bg: #0d0f10;
-  --surface: #15181a;
-  --surface-2: #1c2022;
-  --surface-3: #24292c;
-  --ink: #f4f1eb;
-  --ink-2: #d9d4cc;
-  --muted: #a39d94;
-  --muted-2: #7c7770;
-  --line: #2a2e30;
-  --line-strong: #3a4043;
-  --ember: #ff6a47;
-  --ember-hover: #ff7d5e;
-  --ember-soft: #2a1712;
-  --ember-border: #4a241a;
+  --bg: #0b0b0c;
+  --surface: #141414;
+  --surface-2: #1c1c1c;
+  --surface-3: #262626;
+  --ink: #f2f2f0;
+  --ink-2: #d8d8d6;
+  --muted: #a8a49b;
+  --muted-2: #8a8a86;
+  --line: #2a2a2a;
+  --line-strong: #3a3a3a;
+  --ember: #e75f62;
+  --ember-hover: #ef7a7d;
+  --ember-soft: #2a1516;
+  --ember-border: #4d2427;
   --green: #4ade80;
   --green-soft: #10281a;
   --amber: #f2bb58;
@@ -169,7 +171,7 @@ pre {
 .logo svg {
   display: block;
   flex: none;
-  filter: drop-shadow(0 2px 4px rgba(22, 24, 26, 0.12));
+  filter: drop-shadow(0 2px 4px rgba(11, 11, 12, 0.12));
 }
 
 .logo-type {
@@ -232,7 +234,7 @@ pre {
 .btn-primary {
   background: var(--ember);
   color: #fff;
-  box-shadow: 0 1px 1px rgba(22, 24, 26, 0.08), 0 6px 18px color-mix(in srgb, var(--ember) 22%, transparent);
+  box-shadow: 0 1px 1px rgba(11, 11, 12, 0.08), 0 6px 18px color-mix(in srgb, var(--ember) 22%, transparent);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -242,7 +244,7 @@ pre {
 .btn-outline {
   background: var(--surface);
   border-color: var(--line);
-  box-shadow: 0 1px 2px rgba(22, 24, 26, 0.03);
+  box-shadow: 0 1px 2px rgba(11, 11, 12, 0.03);
 }
 
 .btn-outline:hover:not(:disabled) {
@@ -1144,8 +1146,8 @@ pre {
   border: 1px solid var(--line);
   border-radius: 18px;
   box-shadow:
-    0 30px 70px rgba(22, 24, 26, 0.16),
-    0 2px 8px rgba(22, 24, 26, 0.06),
+    0 30px 70px rgba(11, 11, 12, 0.16),
+    0 2px 8px rgba(11, 11, 12, 0.06),
     inset 0 1px 0 rgba(255, 255, 255, 0.65);
   overflow: hidden;
   transform: rotate(0.6deg);
@@ -1869,7 +1871,7 @@ pre {
   border-radius: 8px 8px 0 0;
   padding: 8px;
   height: calc(100% - 10px);
-  box-shadow: 0 8px 20px rgba(22, 24, 26, 0.06);
+  box-shadow: 0 8px 20px rgba(11, 11, 12, 0.06);
 }
 
 .sheet-preview-grid i {
@@ -3799,7 +3801,7 @@ pre {
 .big-tool-popover { position: absolute; top: calc(100% + 6px); right: 0; z-index: 60; display: flex; flex-wrap: wrap; gap: 8px; width: max-content; max-width: min(92vw, 420px); padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface, #fff); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); }
 .big-tool { position: relative; display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 28px; padding: 0 4px; border: 0; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; flex: none; }
 .big-tool:hover:not(:disabled) { background: var(--line); }
-.big-tool.is-active { background: var(--line); color: var(--accent, #ff5a36); }
+.big-tool.is-active { background: var(--line); color: var(--ember); }
 .big-tool:disabled, .big-tool.is-disabled { opacity: 0.35; cursor: not-allowed; }
 .big-tool input[type="color"] { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 .big-tool-text { font-size: 12px; font-weight: 600; }
@@ -3873,3 +3875,9 @@ pre {
 .big-sheet-calc:disabled { opacity: 0.5; cursor: default; }
 
 .big-filter-swatch { width: 16px; height: 16px; border-radius: 4px; border: 1px solid rgba(128, 128, 128, 0.5); flex: none; }
+
+/* The logo's black tile needs an edge to stand out on the dark theme's near-black surfaces. */
+[data-theme="dark"] .logo svg > rect:first-child {
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}

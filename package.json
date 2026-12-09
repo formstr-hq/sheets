@@ -16,7 +16,7 @@
     "android": "pnpm cap:sync && cap open android",
     "android:apk": "pnpm cap:sync && cd android && ./gradlew assembleDebug",
     "ios": "pnpm cap:sync && cap open ios",
-    "cap:assets": "pnpm dlx @capacitor/assets generate --android --ios --iconBackgroundColor '#141719' --iconBackgroundColorDark '#141719' --splashBackgroundColor '#f7f4ef' --splashBackgroundColorDark '#111315'"
+    "cap:assets": "pnpm dlx @capacitor/assets generate --android --ios --iconBackgroundColor '#0b0b0c' --iconBackgroundColorDark '#0b0b0c' --splashBackgroundColor '#f4f4f3' --splashBackgroundColorDark '#0b0b0c'"
   },
   "dependencies": {
     "@capacitor/android": "^9.1.1",

@@ -740,7 +740,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const importDocument = useCallback(
     async (title: string, sheets: Sheet[]) => {
       const document = createWorkbookFromFortune(title, sheets);
-      return createFromDocument(title, document, "import", "#FF5A36");
+      return createFromDocument(title, document, "import", "#E5484D");
     },
     [createFromDocument],
   );
@@ -781,7 +781,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         updatedAt: root.updatedAt,
         sharedWith: [],
         template: "import",
-        color: "#FF5A36",
+        color: "#E5484D",
         relayHints: relays.slice(0, 3),
         lastEventAt: event.created_at * 1000,
         lastEventId: event.id,

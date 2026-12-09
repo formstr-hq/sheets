@@ -13,7 +13,7 @@ const config: CapacitorConfig = {
     SplashScreen: {
       // platform.ts hides it once the app has started; this is only the fallback.
       launchShowDuration: 2000,
-      backgroundColor: "#f7f4ef",
+      backgroundColor: "#f4f4f3",
       showSpinner: false,
     },
     Keyboard: {

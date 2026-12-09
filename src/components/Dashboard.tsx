@@ -463,7 +463,7 @@ export function Dashboard() {
                     if (event.key === "Enter") openEntry(entry);
                   }}
                 >
-                  <SheetPreview color={entry.color || "#FF5A36"} seed={entry.coordinate} />
+                  <SheetPreview color={entry.color || "#E5484D"} seed={entry.coordinate} />
                   <div className="sheet-card-body">
                     <div className="sheet-card-title-row">
                       <div>

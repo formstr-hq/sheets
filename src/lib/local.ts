@@ -113,7 +113,7 @@ export function setTheme(theme: "light" | "dark"): void {
   document.documentElement.dataset.theme = theme;
   document
     .querySelector('meta[name="theme-color"]')
-    ?.setAttribute("content", theme === "dark" ? "#0d0f10" : "#faf8f5");
+    ?.setAttribute("content", theme === "dark" ? "#141414" : "#ffffff");
 }
 
 /**
