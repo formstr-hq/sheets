@@ -344,7 +344,7 @@ function budgetDocument(title: string): SheetDocument {
     {
       r: 9,
       c: 1,
-      cell: formulaCell("SUM(B4:B9)", 24300, "$24,300.00", "$#,##0.00"),
+      cell: formulaCell("SUM(B4:B9)", 24500, "$24,500.00", "$#,##0.00"),
     },
     {
       r: 9,
@@ -354,12 +354,12 @@ function budgetDocument(title: string): SheetDocument {
     {
       r: 9,
       c: 3,
-      cell: formulaCell("SUM(D4:D9)", 2730, "$2,730.00", "$#,##0.00"),
+      cell: formulaCell("SUM(D4:D9)", 2930, "$2,930.00", "$#,##0.00"),
     },
     {
       r: 9,
       c: 4,
-      cell: formulaCell("IF(B10=0,0,C10/B10)", 0.8877, "88.8%", "0.0%"),
+      cell: formulaCell("IF(B10=0,0,C10/B10)", 21570 / 24500, "88.0%", "0.0%"),
     },
     { r: 11, c: 0, cell: text("Tip: change Actual and watch Remaining + Used recalculate.", { fc: MUTED, fs: 10, it: 1 }) },
   ];
