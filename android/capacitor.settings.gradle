@@ -20,3 +20,6 @@ project(':capacitor-splash-screen').projectDir = new File('../node_modules/.pnpm
 
 include ':capacitor-status-bar'
 project(':capacitor-status-bar').projectDir = new File('../node_modules/.pnpm/@capacitor+status-bar@9.0.2_@capacitor+core@9.1.1/node_modules/@capacitor/status-bar/android')
+
+include ':nostr-signer-capacitor-plugin'
+project(':nostr-signer-capacitor-plugin').projectDir = new File('../node_modules/.pnpm/nostr-signer-capacitor-plugin@0.0.5_patch_hash=6f0f91230543402179494464ac568fe80cfaf68f_3aede30b94d228b07b05bf6ce2d064e0/node_modules/nostr-signer-capacitor-plugin/android')

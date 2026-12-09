@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -11,12 +11,16 @@ import {
   Link2,
   Loader2,
   ShieldCheck,
+  Smartphone,
 } from "lucide-react";
+import type { AndroidSignerAppInfo } from "@formstr/signer";
 import { Dialog } from "./Dialog";
 import { LogoMark } from "./Logo";
 import { useAuth } from "../providers/AuthProvider";
 import { useToast } from "../providers/ToastProvider";
 import { cx, downloadText, shortNpub } from "../lib/utils";
+import { extensionLoginAvailable } from "../lib/platform";
+import { nip55Available } from "../lib/signerInstance";
 
 type Mode = "extension" | "create" | "existing" | "bunker" | "backup";
 
@@ -24,10 +28,13 @@ export function LoginModal({ open, onClose }: { open: boolean; onClose: () => vo
   const auth = useAuth();
   const { toast } = useToast();
   const [mode, setMode] = useState<Mode>(() =>
-    typeof window !== "undefined" && (window as unknown as { nostr?: unknown }).nostr
+    extensionLoginAvailable() && typeof window !== "undefined" && (window as unknown as { nostr?: unknown }).nostr
       ? "extension"
       : "create",
   );
+  // NIP-55 signer apps installed on the phone (Android app only); null while looking.
+  const [signerApps, setSignerApps] = useState<AndroidSignerAppInfo[] | null>(null);
+  const [signingWith, setSigningWith] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [passphrase, setPassphrase] = useState("");
@@ -42,6 +49,32 @@ export function LoginModal({ open, onClose }: { open: boolean; onClose: () => vo
     () => typeof window !== "undefined" && !!(window as unknown as { nostr?: unknown }).nostr,
     [],
   );
+
+  useEffect(() => {
+    if (!open || !nip55Available) return;
+    let cancelled = false;
+    auth
+      .listSignerApps()
+      .then((apps) => !cancelled && setSignerApps(apps))
+      .catch(() => !cancelled && setSignerApps([]));
+    return () => {
+      cancelled = true;
+    };
+    // Look again each time the dialog opens (a signer may have been installed meanwhile).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const loginSignerApp = (app: AndroidSignerAppInfo) =>
+    run(async () => {
+      setSigningWith(app.packageName);
+      try {
+        await auth.loginWithSignerApp(app.packageName);
+      } finally {
+        setSigningWith(null);
+      }
+      toast(`Signed in with ${app.name}.`, "success");
+      onClose();
+    });
 
   const close = () => {
     if (mode === "backup") return;
@@ -207,53 +240,101 @@ export function LoginModal({ open, onClose }: { open: boolean; onClose: () => vo
         </div>
       ) : (
         <div className="login-panel">
-          <button
-            type="button"
-            className={cx("login-method", mode === "extension" && "is-active")}
-            onClick={() => setMode("extension")}
-          >
-            <span className="login-method-icon">
-              <Globe size={19} />
-            </span>
-            <span>
-              <strong>Browser extension</strong>
-              <small>NIP-07 · Alby, nos2x, Keys</small>
-            </span>
-          </button>
-
-          {mode === "extension" && (
-            <div className="login-form">
-              {hasExtension ? (
-                <>
-                  <p className="form-note">
-                    Your extension will ask for permission to sign and encrypt on
-                    your behalf.
-                  </p>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-full"
-                    disabled={busy}
-                    onClick={loginExtension}
-                  >
-                    {busy ? <Loader2 size={16} className="spin" /> : <Globe size={16} />}
-                    Connect extension
-                  </button>
-                </>
-              ) : (
+          {nip55Available && (
+            <>
+              {signerApps === null ? (
+                <div className="server-empty">
+                  <Loader2 size={14} className="spin" /> Looking for signer apps…
+                </div>
+              ) : signerApps.length === 0 ? (
                 <div className="callout callout-info">
                   <AlertCircle size={16} />
                   <p>
-                    No NIP-07 extension found. Install one, or use a local key
-                    below.
+                    No signer app found. Install a NIP-55 signer such as Amber to keep your key in
+                    its own app, or use a key below.
                   </p>
                 </div>
+              ) : (
+                signerApps.map((app) => (
+                  <button
+                    key={app.packageName}
+                    type="button"
+                    className="login-method"
+                    disabled={busy}
+                    onClick={() => loginSignerApp(app)}
+                  >
+                    <span className="login-method-icon">
+                      {signingWith === app.packageName ? (
+                        <Loader2 size={19} className="spin" />
+                      ) : app.iconUrl ? (
+                        <img src={app.iconUrl} alt="" width={22} height={22} />
+                      ) : (
+                        <Smartphone size={19} />
+                      )}
+                    </span>
+                    <span>
+                      <strong>Sign in with {app.name}</strong>
+                      <small>NIP-55 · your key stays in {app.name}</small>
+                    </span>
+                  </button>
+                ))
               )}
-            </div>
+            </>
           )}
 
-          <div className="login-divider">
-            <span>or use a local key</span>
-          </div>
+          {extensionLoginAvailable() && (
+            <>
+              <button
+                type="button"
+                className={cx("login-method", mode === "extension" && "is-active")}
+                onClick={() => setMode("extension")}
+              >
+                <span className="login-method-icon">
+                  <Globe size={19} />
+                </span>
+                <span>
+                  <strong>Browser extension</strong>
+                  <small>NIP-07 · Alby, nos2x, Keys</small>
+                </span>
+              </button>
+
+              {mode === "extension" && (
+                <div className="login-form">
+                  {hasExtension ? (
+                    <>
+                      <p className="form-note">
+                        Your extension will ask for permission to sign and encrypt on
+                        your behalf.
+                      </p>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-full"
+                        disabled={busy}
+                        onClick={loginExtension}
+                      >
+                        {busy ? <Loader2 size={16} className="spin" /> : <Globe size={16} />}
+                        Connect extension
+                      </button>
+                    </>
+                  ) : (
+                    <div className="callout callout-info">
+                      <AlertCircle size={16} />
+                      <p>
+                        No NIP-07 extension found. Install one, or use a local key
+                        below.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+
+          {(extensionLoginAvailable() || nip55Available) && (
+            <div className="login-divider">
+              <span>or use a local key</span>
+            </div>
+          )}
 
           <div className="login-tabs" role="tablist">
             <button
@@ -444,6 +525,8 @@ export function UnlockScreen() {
         await auth.unlockWithPassphrase(passphrase);
       } else if (auth.account?.method === "nip46") {
         await auth.reconnectRemote();
+      } else if (auth.account?.method === "android" && auth.account.androidPackageName) {
+        await auth.loginWithSignerApp(auth.account.androidPackageName);
       } else {
         await auth.loginWithExtension();
       }
@@ -469,7 +552,9 @@ export function UnlockScreen() {
             ? "Enter the passphrase for this device. It never leaves your browser."
             : auth.account?.method === "nip46"
               ? "Reconnect to your remote signer to continue."
-              : "Your extension will re-authorize this session."}
+              : auth.account?.method === "android"
+                ? "Your signer app will re-authorize this session."
+                : "Your extension will re-authorize this session."}
         </p>
         {needsPassphrase && (
           <label className="field">

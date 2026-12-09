@@ -39,6 +39,7 @@
     "exceljs": "4.4.0",
     "fflate": "0.8.2",
     "lucide-react": "^1.66.0",
+    "nostr-signer-capacitor-plugin": "0.0.5",
     "nostr-tools": "^2.25.4",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
@@ -57,7 +58,10 @@
   "pnpm": {
     "onlyBuiltDependencies": [
       "esbuild"
-    ]
+    ],
+    "patchedDependencies": {
+      "nostr-signer-capacitor-plugin@0.0.5": "patches/nostr-signer-capacitor-plugin@0.0.5.patch"
+    }
   },
   "packageManager": "pnpm@10.15.0"
 }

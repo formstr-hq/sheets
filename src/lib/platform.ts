@@ -11,6 +11,11 @@ export function isNativeApp(): boolean {
   return Capacitor.isNativePlatform();
 }
 
+/** Browser extensions (NIP-07) only exist on the website; the app's WebView never has one. */
+export function extensionLoginAvailable(): boolean {
+  return !isNativeApp();
+}
+
 /** The origin links are built on: the page's own on the web, the public site in the app. */
 export function publicOrigin(): string {
   if (typeof window === "undefined" || isNativeApp()) return APP_URL;
