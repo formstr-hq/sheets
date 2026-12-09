@@ -823,7 +823,7 @@ export function BigSheetView({
         title: entry.title,
         onProgress: (done, total) => setCalculating(`Preparing the .xlsx… ${done} of ${total} parts`),
       });
-      downloadBlob(`${fileSafeName(entry.title || "sheet")}.xlsx`, blob);
+      await downloadBlob(`${fileSafeName(entry.title || "sheet")}.xlsx`, blob);
       toast("The .xlsx file is ready. It has your latest edits, saved or not.", "success");
     } catch (error) {
       toast(error instanceof Error ? error.message : "Couldn't prepare the .xlsx file.", "error");

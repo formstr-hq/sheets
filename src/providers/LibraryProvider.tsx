@@ -74,6 +74,7 @@ import type {
 } from "../lib/types";
 import type { FileSigner } from "@formstr/drive-sdk";
 import { useAuth, type ActiveSigner } from "./AuthProvider";
+import { publicOrigin } from "../lib/platform";
 
 /** Shown when a relay accepted a save but does not hold it when asked. */
 const NOT_STORED_MESSAGE = "A relay said it saved your sheet but doesn't have it. Your work is safe on this device; we'll try again.";
@@ -1317,7 +1318,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       });
       const keys: Record<string, string> = { viewKey: entry.viewKey };
       if (mode === "edit" && entry.editKey) keys.editKey = entry.editKey;
-      return `${window.location.origin}/s/${naddr}${SHARE_HASH_PREFIX}${encodeNKeys(keys)}`;
+      return `${publicOrigin()}/s/${naddr}${SHARE_HASH_PREFIX}${encodeNKeys(keys)}`;
     },
     [relays],
   );

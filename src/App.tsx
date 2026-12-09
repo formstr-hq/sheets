@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from "react";
-import { BrowserRouter, matchPath, Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { useEffect, useState, type ReactNode } from "react";
+import { BrowserRouter, matchPath, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { Loader2 } from "lucide-react";
 import { Landing } from "./components/Landing";
 import { LoginModal, UnlockScreen } from "./components/LoginModal";
@@ -11,6 +11,7 @@ import { ProfileProvider } from "./providers/ProfileProvider";
 import { LibraryProvider } from "./providers/LibraryProvider";
 import { ToastProvider } from "./providers/ToastProvider";
 import { UploadProgressCard } from "./components/UploadProgressCard";
+import { initNativeApp } from "./lib/platform";
 
 function Splash() {
   return (
@@ -20,6 +21,17 @@ function Splash() {
       <span>Opening Formstr Sheets…</span>
     </div>
   );
+}
+
+/** Native app only: deep links, the back button and the status bar (see platform.ts). Renders nothing. */
+function NativeBridge() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    void initNativeApp(navigate);
+    // Once: the listeners live as long as the app.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return null;
 }
 
 function AppRoutes() {
@@ -69,6 +81,7 @@ function AppRoutes() {
 export default function App() {
   return (
     <BrowserRouter>
+      <NativeBridge />
       <ToastProvider>
         <AuthProvider>
           <ProfileProvider>

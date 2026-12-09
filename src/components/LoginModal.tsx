@@ -110,7 +110,7 @@ export function LoginModal({ open, onClose }: { open: boolean; onClose: () => vo
 
   const downloadRecovery = () => {
     if (!backup) return;
-    downloadText(
+    void downloadText(
       `formstr-sheets-recovery-${backup.npub.slice(0, 12)}.txt`,
       [
         "Formstr Sheets — account recovery",

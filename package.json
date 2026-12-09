@@ -11,9 +11,23 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:fuzz": "node tools/test-fuzz.mjs",
-    "parity": "node tools/parity-progress.mjs"
+    "parity": "node tools/parity-progress.mjs",
+    "cap:sync": "pnpm build && cap sync",
+    "android": "pnpm cap:sync && cap open android",
+    "android:apk": "pnpm cap:sync && cd android && ./gradlew assembleDebug",
+    "ios": "pnpm cap:sync && cap open ios",
+    "cap:assets": "pnpm dlx @capacitor/assets generate --android --ios --iconBackgroundColor '#141719' --iconBackgroundColorDark '#141719' --splashBackgroundColor '#f7f4ef' --splashBackgroundColorDark '#111315'"
   },
   "dependencies": {
+    "@capacitor/android": "^9.1.1",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/core": "^9.1.1",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/ios": "^9.1.1",
+    "@capacitor/keyboard": "^9.0.0",
+    "@capacitor/share": "^9.0.2",
+    "@capacitor/splash-screen": "^9.0.2",
+    "@capacitor/status-bar": "^9.0.2",
     "@formstr/drive-sdk": "^0.2.1",
     "@formstr/local-relay": "^0.6.5",
     "@formstr/signer": "0.2.2",
@@ -31,6 +45,7 @@
     "react-router-dom": "^7.18.5"
   },
   "devDependencies": {
+    "@capacitor/cli": "^9.1.1",
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.5",
     "@types/react-dom": "^19.2.3",

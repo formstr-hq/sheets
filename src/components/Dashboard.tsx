@@ -277,7 +277,7 @@ export function Dashboard() {
                     icon={<Download size={15} />}
                     label="Download recovery file"
                     onClick={() => {
-                      downloadText(
+                      void downloadText(
                         `formstr-sheets-recovery-${(auth.npub ?? userPubkey).slice(0, 12)}.txt`,
                         [
                           "Formstr Sheets — account recovery",

@@ -539,7 +539,7 @@ export function Editor() {
     const currentDoc = documentRef.current;
     if (!currentDoc) return;
     try {
-      exportActiveSheetCsv(await buildCurrentWorkbook(currentDoc, Date.now()));
+      await exportActiveSheetCsv(await buildCurrentWorkbook(currentDoc, Date.now()));
       toast("Current sheet exported.", "success");
     } catch (err) {
       toast(err instanceof Error ? err.message : "Couldn't export this sheet.", "error");

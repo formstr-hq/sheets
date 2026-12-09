@@ -3,6 +3,7 @@ import type { Cell, CellWithRowAndCol, Sheet } from "./legacy/fortuneFormat";
 import { DEFAULT_COLS, DEFAULT_ROWS } from "./constants";
 import { fileSafeName, randomId } from "./utils";
 import { valueFromExcelCell } from "./xlsxCells";
+import { saveFile } from "./platform";
 import {
   fromDateSerial as fromSerial,
   workbookToFortuneSheets,
@@ -345,17 +346,17 @@ export async function exportSpreadsheet(document: WorkbookDocument): Promise<voi
   const blob = new Blob([buffer], {
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   });
-  downloadBlob(`${fileSafeName(document.title)}.xlsx`, blob);
+  await downloadBlob(`${fileSafeName(document.title)}.xlsx`, blob);
 }
 
-export function exportActiveSheetCsv(document: WorkbookDocument, sheetId?: string): void {
+export function exportActiveSheetCsv(document: WorkbookDocument, sheetId?: string): Promise<void> {
   const sheets = workbookToFortuneSheets(document);
   const targetId = sheetId ?? document.activeSheetId;
   const sheet =
     sheets.find((item) => item.id === targetId) ??
     sheets.find((item) => item.status === 1) ??
     sheets[0];
-  if (!sheet) return;
+  if (!sheet) return Promise.resolve();
   const celldata = sheet.celldata ?? [];
   let maxRow = 0;
   let maxCol = 0;
@@ -386,16 +387,10 @@ export function exportActiveSheetCsv(document: WorkbookDocument, sheetId?: strin
     )
     .join("\n");
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-  downloadBlob(`${fileSafeName(document.title)}-${fileSafeName(sheet.name)}.csv`, blob);
+  return downloadBlob(`${fileSafeName(document.title)}-${fileSafeName(sheet.name)}.csv`, blob);
 }
 
-export function downloadBlob(filename: string, blob: Blob): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+/** A browser download on the web; the share sheet in the native app (see platform.ts). */
+export function downloadBlob(filename: string, blob: Blob): Promise<void> {
+  return saveFile(filename, blob);
 }
