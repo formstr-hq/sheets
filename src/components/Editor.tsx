@@ -109,7 +109,7 @@ export function Editor() {
       lastEventId: existing.lastEventId ?? parsedLink.lastEventId,
     };
   }, [existing, parsedLink]);
-  const entryKey = entry ? `${entry.coordinate}|${entry.viewKey}|${entry.editKey ?? ""}` : "";
+  const entryKey = entry ? `${entry.coordinate}|${entry.viewKey}|${entry.editKey ?? ""}|${entry.role}|${entry.collab?.linkWriteKey ?? ""}` : "";
   const entryRef = useRef<LibraryEntry | null>(entry);
 
   const [sheetDocument, setSheetDocument] = useState<SheetDocument | null>(null);
@@ -196,8 +196,8 @@ export function Editor() {
   const saveNow = useCallback(async () => {
     const currentEntry = entryRef.current;
     const currentDoc = documentRef.current;
-    if (!currentEntry?.editKey || !currentDoc) {
-      if (currentEntry && !currentEntry.editKey) updateSaveState("readonly");
+    if (!currentEntry || !canWrite(currentEntry) || !currentDoc) {
+      if (currentEntry && !canWrite(currentEntry)) updateSaveState("readonly");
       return;
     }
     // Nothing was edited since the last save (or load): there is nothing to write, so no new version is published.
@@ -273,7 +273,7 @@ export function Editor() {
   saveNowRef.current = saveNow;
 
   const scheduleSave = useCallback(() => {
-    if (!entryRef.current?.editKey) return;
+    if (!entryRef.current || !canWrite(entryRef.current)) return;
     updateSaveState("unsaved");
     // With autosave off a change only marks the sheet unsaved; the user saves explicitly.
     if (!AUTOSAVE_ENABLED) return;
@@ -288,7 +288,7 @@ export function Editor() {
   /** The grid has (or no longer has) unsaved changes. */
   const handleGridDirty = useCallback(
     (isDirty: boolean) => {
-      if (!entryRef.current?.editKey || applyingRemoteRef.current) return;
+      if (!entryRef.current || !canWrite(entryRef.current) || applyingRemoteRef.current) return;
       if (isDirty) {
         markDirty();
         scheduleSave();
@@ -345,7 +345,7 @@ export function Editor() {
       });
       dirtyRef.current = false;
       setDirty(false);
-      updateSaveState(currentEntry.editKey ? "saved" : "readonly");
+      updateSaveState(canWrite(currentEntry) ? "saved" : "readonly");
       setRemoteUpdate(null);
       const referenced = collectReferencedPubkeys(prepared);
       if (referenced.length > 0) void profiles.ensureProfiles(referenced);
@@ -398,10 +398,10 @@ export function Editor() {
           currentEntry.draft
             ? "draft"
             : result.localOnly || pending
-              ? currentEntry.editKey
+              ? canWrite(currentEntry)
                 ? "offline"
                 : "readonly"
-              : currentEntry.editKey
+              : canWrite(currentEntry)
                 ? "saved"
                 : "readonly",
         );
@@ -409,7 +409,7 @@ export function Editor() {
         const referenced = collectReferencedPubkeys(doc);
         if (referenced.length > 0) void profiles.ensureProfiles(referenced);
         if (currentEntry.source === "link" && auth.pubkey) library.addLinkEntry(currentEntry);
-        if (AUTOSAVE_ENABLED && pending && currentEntry.editKey) {
+        if (AUTOSAVE_ENABLED && pending && canWrite(currentEntry)) {
           window.setTimeout(() => void saveNowRef.current(), 1200);
         }
       })
@@ -518,7 +518,7 @@ export function Editor() {
     return () => {
       const currentEntry = entryRef.current;
       const currentDoc = documentRef.current;
-      if (currentEntry?.editKey && dirtyRef.current && currentDoc) {
+      if (currentEntry && canWrite(currentEntry) && dirtyRef.current && currentDoc) {
         void buildCurrentWorkbook(currentDoc, Date.now()).then((built) => {
           if (AUTOSAVE_ENABLED) {
             void library.saveDocument(currentEntry, built).catch(() => {});
@@ -817,7 +817,7 @@ export function Editor() {
                     void copyLink("view");
                   }}
                 />
-                {entry.editKey && (
+                {(entry.collab ? entry.collab.mode === "link" && !!entry.collab.linkWriteKey : !!entry.editKey) && (
                   <MenuItem
                     icon={<KeyRound size={15} />}
                     label="Copy edit link"

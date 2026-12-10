@@ -89,6 +89,11 @@ function collectEvents(
   });
 }
 
+/** Several filters in one subscription: it settles shortly after the last event of any of them, not once per filter. */
+export function fetchEventsMany(relays: string[], filters: Filter[], timeoutMs = 7000): Promise<Event[]> {
+  return collectEvents(relays, filters, timeoutMs);
+}
+
 export function fetchEvents(
   relays: string[],
   filter: Filter,

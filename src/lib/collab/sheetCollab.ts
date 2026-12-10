@@ -3,7 +3,7 @@
 
 import type { Event } from "nostr-tools";
 import { KIND_SHEET } from "../constants";
-import { fetchEvents } from "../nostr";
+import { fetchEventsMany } from "../nostr";
 import type { LibraryEntry } from "../types";
 import {
   KIND_ROSTER,
@@ -114,11 +114,19 @@ export interface CollabState {
 export async function fetchCollabState(relays: string[], entry: LibraryEntry, timeoutMs = 7000): Promise<CollabState> {
   const keys = sheetKeysOf(entry);
   const coordinate = coordinateOf(keys.anchor, keys.sheetId);
-  const [rosters, tagged, owner] = await Promise.all([
-    fetchEvents(relays, { kinds: [KIND_ROSTER], authors: [keys.anchor], "#d": [keys.sheetId] }, timeoutMs),
-    fetchEvents(relays, { kinds: [KIND_SHEET], "#a": [coordinate] }, timeoutMs),
-    fetchEvents(relays, { kinds: [KIND_SHEET], authors: [keys.anchor], "#d": [keys.sheetId] }, timeoutMs),
-  ]);
+  // One subscription for everything: a sheet that was never shared has no roster, and a query of its own for that
+  // would wait out its whole timeout.
+  const events = await fetchEventsMany(
+    relays,
+    [
+      { kinds: [KIND_ROSTER], authors: [keys.anchor], "#d": [keys.sheetId] },
+      { kinds: [KIND_SHEET], "#a": [coordinate] },
+      { kinds: [KIND_SHEET], authors: [keys.anchor], "#d": [keys.sheetId] },
+    ],
+    timeoutMs,
+  );
+  const rosters = events.filter((event) => event.kind === KIND_ROSTER);
+  const versions = events.filter((event) => event.kind === KIND_SHEET);
   const roster = currentRoster(rosters, keys)?.roster ?? null;
-  return { roster, versions: latestAccepted([...tagged, ...owner], keys, roster), lockedOut: lockedOut(rosters, keys) };
+  return { roster, versions: latestAccepted(versions, keys, roster), lockedOut: lockedOut(rosters, keys) };
 }

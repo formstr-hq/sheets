@@ -967,7 +967,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           lastEventId: existing?.lastEventId,
         };
       }
-      return existing ?? null;
+      // No keys in the address: nothing to add to the library's own entry (which the editor reads live). Returning a
+      // snapshot of it here made stale fields win (a sheet still marked unsaved after its first save).
+      return null;
     } catch {
       return null;
     }
@@ -1291,6 +1293,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         );
         replaceEntries(next);
         // The first save is when the sheet joins the library on the relays (and so on the user's other devices).
+        // A sheet made here has no roster yet: remembering that spares the first share a wait on the relays.
+        if (wasDraft && isCollab(entry)) rostersRef.current.set(entry.coordinate, null);
         if (wasDraft) {
           const saved = next.find((item) => item.coordinate === entry.coordinate);
           if (saved) {
@@ -1433,8 +1437,11 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   /** The roster as last published, or the one a sheet has before it is first shared (only the owner writes). */
   const rosterOf = useCallback(
     async (entry: LibraryEntry): Promise<Roster> => {
+      const fresh = () => ({ v: 1 as const, epoch: entry.collab?.epoch ?? 1, mode: entry.collab?.mode ?? ("invited" as const), members: [] });
+      // Known from opening the sheet (and kept current by its subscription): no wait on the relays.
+      if (rostersRef.current.has(entry.coordinate)) return rostersRef.current.get(entry.coordinate) ?? fresh();
       const state = await fetchCollabState(mergeRelays(relays, entry.relayHints ?? []), entry, 5000);
-      return state.roster ?? { v: 1, epoch: entry.collab?.epoch ?? 1, mode: entry.collab?.mode ?? "invited", members: [] };
+      return state.roster ?? fresh();
     },
     [relays],
   );
@@ -1452,7 +1459,6 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const sendInvitation = useCallback(
     async (entry: LibraryEntry, to: string, role: "editor" | "viewer", revoked = false) => {
       if (!signer || !pubkey || !entry.collab) throw new Error("Please sign in first.");
-      const inbox = await fetchUserRelays(relays, to).catch(() => []);
       const invitation: Invitation = {
         sheetId: entry.id,
         anchor: entry.editPubkey,
@@ -1466,7 +1472,15 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         color: entry.color,
         ...(revoked ? { revoked: true } : {}),
       };
-      await publishEvent(await wrapInvitation(signer, to, invitation), mergeRelays(relays, entry.relayHints ?? [], inbox));
+      const wrap = await wrapInvitation(signer, to, invitation);
+      await publishEvent(wrap, mergeRelays(relays, entry.relayHints ?? []));
+      // Also to the relays they read (NIP-65), without making the owner wait for that lookup.
+      void fetchUserRelays(relays, to)
+        .then((inbox) => {
+          const extra = inbox.filter((url) => !relays.includes(url));
+          return extra.length ? publishEvent(wrap, extra) : undefined;
+        })
+        .catch(() => undefined);
     },
     [pubkey, relays, signer],
   );

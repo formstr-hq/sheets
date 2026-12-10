@@ -497,7 +497,7 @@ export function Dashboard() {
                                   void copyLink(entry, "view");
                                 }}
                               />
-                              {entry.editKey && (
+                              {(entry.collab ? entry.collab.mode === "link" && !!entry.collab.linkWriteKey : !!entry.editKey) && (
                                 <MenuItem
                                   icon={<KeyRound size={15} />}
                                   label="Copy edit link"
