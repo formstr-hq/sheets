@@ -44,6 +44,11 @@ export interface LibraryEntry {
   source?: "owned" | "grant" | "link";
   /** Bytes the sheet takes in storage (encrypted root plus its Blossom blobs), as last seen. */
   storedBytes?: number;
+  /**
+   * Made on this device and never saved: nothing about it is on relays or storage servers yet. The first save
+   * uploads it and publishes its library entry; deleting it before then leaves no trace anywhere.
+   */
+  draft?: boolean;
 }
 
 export interface SheetIndexPayload {
@@ -113,4 +118,4 @@ export interface SheetTemplate {
   build: (title: string) => WorkbookDocument;
 }
 
-export type SaveState = "idle" | "unsaved" | "saving" | "saved" | "offline" | "readonly";
+export type SaveState = "idle" | "draft" | "unsaved" | "saving" | "saved" | "offline" | "readonly";

@@ -534,6 +534,11 @@ export function Dashboard() {
                       <span className={`role-chip role-${entry.role}`}>
                         {entry.role === "owner" ? "Owner" : entry.role === "editor" ? "Editor" : "Viewer"}
                       </span>
+                      {entry.draft && (
+                        <span className="sheet-card-draft" title="Only on this device until you save it">
+                          Not saved yet
+                        </span>
+                      )}
                       {entry.storedBytes ? (
                         <span className="sheet-card-size" title="Encrypted size in storage">
                           {formatBytes(entry.storedBytes)}
@@ -586,9 +591,11 @@ export function Dashboard() {
         onClose={() => (deleting ? undefined : setDeleteTarget(null))}
         title={deleteTarget?.role === "owner" ? "Delete this spreadsheet?" : "Remove from your sheets?"}
         subtitle={
-          deleteTarget?.role === "owner"
-            ? "A deletion request is published to relays. Its encrypted files stay on your storage servers, and people who already opened it may still hold copies."
-            : "This only removes it from your library. The owner's access grants are unchanged."
+          deleteTarget?.draft
+            ? "It was never saved, so it only exists on this device."
+            : deleteTarget?.role === "owner"
+              ? "It is removed from your storage servers and relays. Anyone you shared it with may still have a copy."
+              : "This only removes it from your library. The owner's access grants are unchanged."
         }
         size="sm"
         footer={

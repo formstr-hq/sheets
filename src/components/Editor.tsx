@@ -57,6 +57,8 @@ function saveLabel(state: SaveState, lastSavedAt?: number): string {
   switch (state) {
     case "saving":
       return "Saving…";
+    case "draft":
+      return "Not saved yet";
     case "unsaved":
       return AUTOSAVE_ENABLED ? "Unsaved changes" : "Unsaved changes - press Ctrl+S to save";
     case "offline":
@@ -194,7 +196,7 @@ export function Editor() {
     }
     // Nothing was edited since the last save (or load): there is nothing to write, so no new version is published.
     // A failed save ("offline") still has its edits waiting, and is retried.
-    if (!dirtyRef.current && saveStateRef.current !== "offline") {
+    if (!dirtyRef.current && saveStateRef.current !== "offline" && saveStateRef.current !== "draft") {
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -300,6 +302,7 @@ export function Editor() {
       onDirtyChange: handleGridDirty,
       save: () => saveNowRef.current(),
       saving: saveState === "saving",
+      unsaved: saveState === "draft",
     }),
     [handleGridDirty, saveState],
   );
@@ -376,13 +379,15 @@ export function Editor() {
         dirtyRef.current = pending;
         setDirty(pending);
         updateSaveState(
-          result.localOnly || pending
-            ? currentEntry.editKey
-              ? "offline"
-              : "readonly"
-            : currentEntry.editKey
-              ? "saved"
-              : "readonly",
+          currentEntry.draft
+            ? "draft"
+            : result.localOnly || pending
+              ? currentEntry.editKey
+                ? "offline"
+                : "readonly"
+              : currentEntry.editKey
+                ? "saved"
+                : "readonly",
         );
         setLoading(false);
         const referenced = collectReferencedPubkeys(doc);
@@ -624,6 +629,7 @@ export function Editor() {
 
   const statusIcon: Record<SaveState, ReactNode> = {
     idle: <Loader2 size={14} className="spin" />,
+    draft: <CloudUpload size={14} />,
     unsaved: <CloudUpload size={14} />,
     saving: <Loader2 size={14} className="spin" />,
     saved: <CheckCircle2 size={14} />,
@@ -726,7 +732,15 @@ export function Editor() {
             </div>
           )}
 
-          <button type="button" className="btn btn-outline" onClick={() => setShareOpen(true)}>
+          <button
+            type="button"
+            className="btn btn-outline"
+            onClick={() => {
+              // A grant points at the published sheet, so a sheet that was never saved is saved first.
+              if (saveStateRef.current === "draft") void saveNow().then(() => saveStateRef.current === "saved" && setShareOpen(true));
+              else setShareOpen(true);
+            }}
+          >
             <Share2 size={15} /> Share
           </button>
 
@@ -924,9 +938,11 @@ export function Editor() {
         onClose={() => (deleting ? undefined : setDeleteOpen(false))}
         title={entry.role === "owner" ? "Delete this spreadsheet?" : "Remove from your sheets?"}
         subtitle={
-          entry.role === "owner"
-            ? "A deletion request is published to relays. Its encrypted files stay on your storage servers, and people who already opened the sheet may still hold copies."
-            : "This removes it from your library. The owner's access grants are unchanged."
+          entry.draft
+            ? "It was never saved, so it only exists on this device."
+            : entry.role === "owner"
+              ? "It is removed from your storage servers and relays. Anyone you shared it with may still have a copy."
+              : "This removes it from your library. The owner's access grants are unchanged."
         }
         size="sm"
         footer={

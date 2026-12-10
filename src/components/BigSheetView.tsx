@@ -171,6 +171,8 @@ export function BigSheetView({
     onDirtyChange: (dirty: boolean) => void;
     save: () => Promise<void>;
     saving: boolean;
+    /** The sheet was never saved (a draft): Save stays available even before anything is edited. */
+    unsaved?: boolean;
   };
 }) {
   const library = useLibrary();
@@ -984,7 +986,7 @@ export function BigSheetView({
   /** `auto`: started by autosave, not by the Save button (no "Saved." toast; a failed one is not retried by itself). */
   const save = useCallback(async (auto = false) => {
     if (host) {
-      if (store.hasChanges) await host.save();
+      if (store.hasChanges || host.unsaved) await host.save();
       return;
     }
     if (!store.hasChanges || savingRef.current) return;
@@ -1365,9 +1367,9 @@ export function BigSheetView({
           Download .xlsx
         </button>
         {canEdit && (
-          <button type="button" className={`btn btn-primary btn-sm big-sheet-save${store.hasChanges ? "" : " is-clean"}`} disabled={saving || !!host?.saving || !store.hasChanges} onClick={() => void save()}>
+          <button type="button" className={`btn btn-primary btn-sm big-sheet-save${store.hasChanges || host?.unsaved ? "" : " is-clean"}`} disabled={saving || !!host?.saving || !(store.hasChanges || host?.unsaved)} onClick={() => void save()}>
             {saving || host?.saving ? <Loader2 size={14} className="spin" /> : <Save size={14} />}
-            {store.hasChanges ? (store.inMemory || store.dirtyCount === 0 ? "Save" : `Save ${store.dirtyCount} changed chunk${store.dirtyCount === 1 ? "" : "s"}`) : "Saved"}
+            {store.hasChanges || host?.unsaved ? (store.inMemory || store.dirtyCount === 0 ? "Save" : `Save ${store.dirtyCount} changed chunk${store.dirtyCount === 1 ? "" : "s"}`) : "Saved"}
           </button>
         )}
       </div>

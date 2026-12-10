@@ -1963,6 +1963,15 @@ pre {
   color: var(--muted);
 }
 
+.sheet-card-draft {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+  color: var(--amber);
+  background: var(--amber-soft);
+}
+
 .sheet-card-new {
   align-items: center;
   justify-content: center;
@@ -2982,7 +2991,8 @@ pre {
 }
 
 .sync-saving,
-.sync-unsaved {
+.sync-unsaved,
+.sync-draft {
   color: var(--amber);
   background: var(--amber-soft);
 }

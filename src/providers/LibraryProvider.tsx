@@ -45,8 +45,8 @@ import {
   subscribeSheet,
 } from "../lib/nostr";
 import { createWorkbookFromFortune } from "../lib/workbook";
-import { BlobUnavailableError, isSheetRootV2, NoStorageServerError, SheetTooLargeToOpenError, type SheetRootV2 } from "../lib/v2/root";
-import { deleteBlobs, editKeySigner, mergeServers } from "../lib/v2/blossom";
+import { BlobUnavailableError, isSheetRootV2, NoStorageServerError, resolveChunks, SheetTooLargeToOpenError, type SheetRootV2 } from "../lib/v2/root";
+import { deleteBlobs, downloadTabBody, editKeySigner, mergeServers } from "../lib/v2/blossom";
 import { BlobJanitor, holdsOfMemory, holdsOfRoot, loadPendingDeletes, savePendingDeletes, type BlobHold } from "../lib/v2/cleanup";
 import { uploadProgress } from "../lib/v2/progress";
 import { templateById } from "../lib/templates";
@@ -55,6 +55,7 @@ import {
   loadHiddenCoordinates,
   loadLibraryCache,
   loadUploadPrefs,
+  removeDocCache,
   saveUploadPrefs as persistUploadPrefs,
   type UploadPrefs,
   saveDocCache,
@@ -466,7 +467,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   // Cards whose size is not known yet get it from the sheet's latest event (a small download; the blobs are not fetched).
   const sizeLookups = useRef(new Set<string>());
   useEffect(() => {
-    const missing = entries.filter((entry) => !entry.storedBytes && !sizesRef.current.has(entry.coordinate) && !sizeLookups.current.has(entry.coordinate));
+    const missing = entries.filter((entry) => !entry.draft && !entry.storedBytes && !sizesRef.current.has(entry.coordinate) && !sizeLookups.current.has(entry.coordinate));
     if (missing.length === 0 || relays.length === 0) return;
     let stopped = false;
     void (async () => {
@@ -534,7 +535,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const persistEntry = useCallback(
     async (entry: LibraryEntry, deleted = false) => {
-      if (!signer || !pubkey || entry.source === "grant") return;
+      if (!signer || !pubkey || entry.source === "grant" || entry.draft) return;
       const payload: SheetMetaPayload = {
         version: 1,
         entry,
@@ -637,7 +638,11 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         setError("Couldn't load your library metadata. Shared sheets still loaded.");
       }
 
-      const merged = [...indexEntries, ...grantEntries].sort(
+      // Unsaved sheets exist only on this device, so the relays cannot list them.
+      const drafts = entriesRef.current.filter(
+        (entry) => entry.draft && !indexEntries.some((owned) => owned.coordinate === entry.coordinate),
+      );
+      const merged = [...drafts, ...indexEntries, ...grantEntries].sort(
         (a, b) => (b.lastOpenedAt ?? b.updatedAt) - (a.lastOpenedAt ?? a.updatedAt),
       );
       replaceEntries(merged);
@@ -679,13 +684,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         createdAt: now,
         updatedAt: now,
       };
-      const event = await buildEvent(coordinateFor(keys.editPubkey, id), {
-        sheetId: id,
-        document: finalDocument,
-        viewKey: keys.viewKey,
-        editKey: keys.editKey,
-        createdAt: Math.floor(now / 1000),
-      });
+      // Nothing is uploaded or published until the sheet is first saved (see LibraryEntry.draft).
       const ownerProfile = profileFor(pubkey);
       const entry: LibraryEntry = {
         id,
@@ -704,28 +703,15 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         template,
         color,
         relayHints: relays.slice(0, 3),
-        lastEventAt: event.created_at * 1000,
-        lastEventId: event.id,
         source: "owned",
-        storedBytes: sizesRef.current.get(coordinateFor(keys.editPubkey, id)),
+        draft: true,
       };
 
-      saveDocCache(entry, finalDocument, {
-        savedAt: now,
-        eventCreatedAt: event.created_at * 1000,
-        eventId: event.id,
-        pending: true,
-      });
-
-      const next = [entry, ...entriesRef.current.filter((item) => item.coordinate !== entry.coordinate)];
-      replaceEntries(next);
-      void publishEvent(event, relays).catch(() => {});
-      void persistEntry(entry).catch(() => {
-        setError("The sheet is saved on this device, but its library metadata didn't reach a relay.");
-      });
+      saveDocCache(entry, finalDocument, { savedAt: now, pending: false });
+      replaceEntries([entry, ...entriesRef.current.filter((item) => item.coordinate !== entry.coordinate)]);
       return entry;
     },
-    [buildEvent, persistEntry, profileFor, pubkey, relays, replaceEntries, signer],
+    [profileFor, pubkey, relays, replaceEntries, signer],
   );
 
   const createSheet = useCallback(
@@ -919,6 +905,11 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const loadDocument = useCallback(
     async (entry: LibraryEntry): Promise<LoadedDocument> => {
       const local = loadDocCache(entry);
+      // Never saved: this device's copy is the only one, so there is nothing to ask the relays for.
+      if (entry.draft) {
+        if (!local) throw new Error("This sheet was never saved, and its copy on this device is gone.");
+        return { doc: local.doc, event: null, localOnly: true, pending: false };
+      }
       if (local?.pending && Date.now() - local.savedAt < 15_000) {
         return { doc: local.doc, event: null, localOnly: true, pending: true };
       }
@@ -1095,6 +1086,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           pending: false,
         });
         void cleanUpAfterSave(entry, before, nextDocument.sheets.map((sheet) => sheet.id)).catch(() => {});
+        const wasDraft = entriesRef.current.find((item) => item.coordinate === entry.coordinate)?.draft ?? entry.draft;
         const next = entriesRef.current.map((item) =>
           item.coordinate === entry.coordinate
             ? {
@@ -1103,10 +1095,20 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
                 updatedAt: now,
                 lastEventAt: event.created_at * 1000,
                 lastEventId: event.id,
+                draft: undefined,
               }
             : item,
         );
         replaceEntries(next);
+        // The first save is when the sheet joins the library on the relays (and so on the user's other devices).
+        if (wasDraft) {
+          const saved = next.find((item) => item.coordinate === entry.coordinate);
+          if (saved) {
+            void persistEntry(saved).catch(() => {
+              setError("The sheet is saved, but its library entry didn't reach a relay. It will be retried on the next save.");
+            });
+          }
+        }
         return { event, accepted: result.accepted };
       } catch (err) {
         saveDocCache(entry, nextDocument, {
@@ -1124,7 +1126,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         throw err;
       }
     },
-    [buildEvent, cleanUpAfterSave, publishedHolds, relays, replaceEntries, reuseFor],
+    [buildEvent, cleanUpAfterSave, persistEntry, publishedHolds, relays, replaceEntries, reuseFor],
   );
 
   const updateTitle = useCallback(
@@ -1146,9 +1148,53 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     [persistEntry, replaceEntries],
   );
 
+  /**
+   * Every file a sheet keeps on storage servers: what its latest version points at (including the chunk lists of
+   * very large tabs, which sit in index files), what this device remembers, and replaced files still waiting to be
+   * cleaned up after a save.
+   */
+  const storedFilesOf = useCallback(
+    async (entry: LibraryEntry): Promise<BlobHold[]> => {
+      const holds = new Map<string, BlobHold>();
+      const add = (list: BlobHold[]) => {
+        for (const hold of list) {
+          const known = holds.get(hold.x);
+          holds.set(hold.x, { x: hold.x, servers: [...new Set([...(known?.servers ?? []), ...hold.servers])] });
+        }
+      };
+      add(holdsOfMemory(reuseFor(entry.coordinate)));
+      add(loadPendingDeletes(entry.coordinate));
+      try {
+        const event = await fetchLatestEvent(relays, { kinds: [KIND_SHEET], authors: [entry.editPubkey], "#d": [entry.id], limit: 1 }, 5000);
+        const parsed: unknown = event ? JSON.parse(decryptWithSecret(event.content, entry.viewKey)) : null;
+        if (isSheetRootV2(parsed)) {
+          add(holdsOfRoot(parsed));
+          const fetchBody = (ref: Parameters<typeof downloadTabBody>[0], servers: string[], type?: number) =>
+            downloadTabBody(ref, [...servers, ...serversRef.current], undefined, type);
+          for (const tab of parsed.tabs) {
+            if (!tab.chunks || Array.isArray(tab.chunks)) continue;
+            const chunks = await resolveChunks(tab, parsed.servers, fetchBody).catch(() => []);
+            add((chunks ?? []).map((chunk) => ({ x: chunk.ref.x, servers: [...parsed.servers] })));
+          }
+        }
+      } catch {
+        // Unreadable or unreachable: the files this device knows of are still deleted.
+      }
+      return [...holds.values()];
+    },
+    [relays, reuseFor],
+  );
+
   const deleteSheet = useCallback(
     async (entry: LibraryEntry) => {
+      // Never saved: nothing exists outside this device.
+      if (entry.draft) {
+        removeDocCache(entry);
+        replaceEntries(entriesRef.current.filter((item) => item.coordinate !== entry.coordinate));
+        return;
+      }
       if (entry.role === "owner" && entry.editKey) {
+        const files = await storedFilesOf(entry);
         try {
           const deletion = buildSheetDeletionEvent({
             sheetId: entry.id,
@@ -1159,7 +1205,16 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         } catch {
           // Local removal still happens; relays may keep old ciphertext.
         }
+        if (files.length > 0) {
+          // Files are deleted by the key that uploaded them. The sheet's own key signs without a prompt; files the
+          // account uploaded need the account's signer (one approval per batch of files).
+          const byEditKey = await deleteBlobs(files, { signer: editKeySigner(entry.editKey) }).catch(() => ({ deleted: 0, failed: files.length }));
+          if (byEditKey.failed > 0 && signer) await deleteBlobs(files, { signer }).catch(() => undefined);
+        }
+        savePendingDeletes(entry.coordinate, []);
+        reuseRef.current.delete(entry.coordinate);
       }
+      removeDocCache(entry);
       const next = entriesRef.current.filter((item) => item.coordinate !== entry.coordinate);
       replaceEntries(next);
       if (entry.source !== "grant") {
@@ -1173,7 +1228,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         saveHiddenCoordinates(pubkey, Array.from(new Set([...currentHidden, entry.coordinate])));
       }
     },
-    [persistEntry, pubkey, relays, replaceEntries],
+    [persistEntry, pubkey, relays, replaceEntries, signer, storedFilesOf],
   );
 
   const shareSheet = useCallback(
