@@ -43,9 +43,12 @@ import {
   fetchUserRelays,
   parseCoordinate,
   publishEvent,
+  sendQuietly,
   subscribeCollab,
+  subscribeLive,
   subscribeSheet,
 } from "../lib/nostr";
+import { buildLiveEvent, readLiveEvent, roomOf, type LiveMessage, type LivePayload } from "../lib/collab/live";
 import { createWorkbookFromFortune } from "../lib/workbook";
 import { BlobUnavailableError, isSheetRootV2, NoStorageServerError, resolveChunks, SheetTooLargeToOpenError, type SheetRootV2 } from "../lib/v2/root";
 import { deleteBlobs, downloadTabBody, editKeySigner, mergeServers } from "../lib/v2/blossom";
@@ -145,6 +148,8 @@ interface LibraryContextValue {
   collabVersions: (entry: LibraryEntry, except?: string) => Promise<TheirVersion[]>;
   /** Collaborative sheets: what an event from subscribeToEntry means — a version to merge, or null. */
   readIncoming: (entry: LibraryEntry, event: Event) => TheirVersion | null;
+  /** Collaborative sheets: the live channel (changes and cursors as they happen). Close it when the sheet closes. */
+  openLive: (entry: LibraryEntry, onMessage: (message: LiveMessage) => void) => { send: (payload: Omit<LivePayload, "v" | "att">) => void; close: () => void };
   buildShareLink: (entry: LibraryEntry, mode: "view" | "edit") => string;
   /** The user's Blossom servers (their kind 10063 list), where large sheets are stored. */
   blossomServers: string[];
@@ -1425,6 +1430,36 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     [persistEntry, pubkey, relays, replaceEntries, signer, storedFilesOf],
   );
 
+  // --- live collaboration (docs/collaboration.md, "Live events") ------------------------------------------------------
+
+  const openLive = useCallback(
+    (entry: LibraryEntry, onMessage: (message: LiveMessage) => void) => {
+      const keys = sheetKeysOf(entry);
+      const epoch = entry.collab?.epoch ?? 1;
+      const viewKey = keys.viewKeys[epoch];
+      const where = mergeRelays(relays, entry.relayHints ?? []);
+      const mine = myAuthor(entry);
+      const stop = subscribeLive(where, roomOf(viewKey), (event) => {
+        if (event.pubkey === mine) return;
+        const message = readLiveEvent(event, keys, epoch, rostersRef.current.get(entry.coordinate) ?? null);
+        if (message) onMessage(message);
+      });
+      // Writing live needs my writer identity (an attestation the first time: one signer prompt, as for saving).
+      const writer = canWrite(entry) ? writerFor(entry, signer).catch(() => null) : Promise.resolve(null);
+      return {
+        send: (payload: Omit<LivePayload, "v" | "att">) => {
+          void writer.then((identity) => {
+            if (!identity) return;
+            const event = buildLiveEvent({ viewKey, secret: identity.secret, payload: { ...payload, v: 1, ...(identity.attestation ? { att: identity.attestation } : {}) } });
+            if (event) sendQuietly(event, where);
+          });
+        },
+        close: stop,
+      };
+    },
+    [relays, signer],
+  );
+
   // --- sharing a collaborative sheet (docs/collaboration.md) ---------------------------------------------------------
 
   const ownerOnly = (entry: LibraryEntry) => {
@@ -1833,6 +1868,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       subscribeToEntry,
       collabVersions,
       readIncoming,
+      openLive,
       buildShareLink,
       blossomServers,
       refreshBlossomServers: fetchServers,
@@ -1867,6 +1903,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       subscribeToEntry,
       collabVersions,
       readIncoming,
+      openLive,
       buildShareLink,
       blossomServers,
       fetchServers,

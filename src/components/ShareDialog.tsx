@@ -125,7 +125,8 @@ export function ShareDialog({
       const pubkey = parsePubkey(npub);
       if (pubkey === auth.pubkey) throw new Error("That's you. You already have access.");
       if (pubkey === entry.ownerPubkey) throw new Error("The owner already has access.");
-      await profiles.ensureProfiles([pubkey]);
+      // Their name and picture are nice to have, not worth a wait: the lookup runs alongside.
+      void profiles.ensureProfiles([pubkey]);
       const profile = profiles.profileFor(pubkey);
       const collaborator: Collaborator = {
         pubkey,

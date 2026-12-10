@@ -146,6 +146,11 @@ export class BigSheetStore {
   rootStamps: RootStamps = {};
   /** Other writers' versions merged into this store: author pubkey -> event id; saved in the root. */
   seen: Record<string, string> = {};
+  /**
+   * Told about every change made HERE (not about what merges bring in), by id, so live collaboration can send it:
+   * cells (row and column ids), a tab's row/column order, a tab's layout, or tabs/title (`meta`).
+   */
+  onLocalChange?: (change: LocalChange) => void;
   /** Bumped by every insert or delete of rows or columns; tells loaded chunks whose formulas still use the old positions. */
   private epoch = 0;
   private bodyEpoch = new Map<string, number>();
@@ -722,6 +727,44 @@ export class BigSheetStore {
     this.emit();
   }
 
+  /** Reports edited cells by id (positions move; ids do not). */
+  private reportCells(changes: readonly Change[]): void {
+    if (!this.onLocalChange) return;
+    const runsByTab = new Map<number, RowRun[]>();
+    const cells: { tab: string; row: string; col: string }[] = [];
+    for (const { tab, row, col } of changes) {
+      let runs = runsByTab.get(tab);
+      if (!runs) runsByTab.set(tab, (runs = padRuns(this.runsOf(tab), this.tabs[tab].rows)));
+      const rowId = rowIdAt(runs, row);
+      const colId = padCols(this.tabs[tab].colIds, this.tabs[tab].cols)[col];
+      if (rowId && colId) cells.push({ tab: this.tabRoots[tab].id, row: rowId, col: colId });
+    }
+    if (cells.length) this.onLocalChange({ kind: "cells", cells });
+  }
+
+  /** Tabs or the title change after the current call (the change itself is not known yet at the start). */
+  private reportMetaSoon(): void {
+    if (this.onLocalChange) queueMicrotask(() => this.onLocalChange?.({ kind: "meta" }));
+  }
+
+  /** The cell as stored (a tombstone included), for sending it live. */
+  storedCell(tab: number, row: number, col: number): WorkbookCell | undefined {
+    return this.rawCell(tab, row, col);
+  }
+
+  /**
+   * Insert/delete steps can no longer be undone (they were sent to collaborators live: undoing them here only would make
+   * the copies disagree). Cell edits stay undoable: an undo is a new, stamped edit that travels like any other.
+   */
+  forgetStructuralUndo(): void {
+    let last = -1;
+    this.undoStack.forEach((step, i) => {
+      if (!Array.isArray(step)) last = i;
+    });
+    if (last >= 0) this.undoStack.splice(0, last + 1);
+    this.emit();
+  }
+
   /** Index of the tab with this id, or -1. */
   tabIndexById(id: string): number {
     return this.tabRoots.findIndex((tab) => tab.id === id);
@@ -830,6 +873,7 @@ export class BigSheetStore {
   /** Sets the sheet's title (stamped, so the newest title wins when versions merge). */
   setTitle(title: string): void {
     if (title === this.root.title) return;
+    this.reportMetaSoon();
     this.root.title = title;
     this.rootStamps = { ...this.rootStamps, title: this.clock.next() };
     this.metaDirty = true;
@@ -964,6 +1008,7 @@ export class BigSheetStore {
         this.undoStack.push(changes);
         if (this.undoStack.length > UNDO_STEPS) this.undoStack.shift();
         this.redoStack = [];
+        this.reportCells(changes);
       }
     }
   }
@@ -993,6 +1038,7 @@ export class BigSheetStore {
     const stamp = this.clock.next();
     const restored = step.map((change) => ({ ...change, before: stamped(change.before, stamp) }));
     this.apply(restored, "before");
+    this.reportCells(restored);
     this.redoStack.push(step);
     return step.map(({ tab, row, col }) => ({ tab, row, col }));
   }
@@ -1002,6 +1048,7 @@ export class BigSheetStore {
     if (!step) return [];
     const stamp = this.clock.next();
     this.apply(step.map((change) => ({ ...change, after: stamped(change.after, stamp) })), "after");
+    this.reportCells(step);
     this.undoStack.push(step);
     return step.map(({ tab, row, col }) => ({ tab, row, col }));
   }
@@ -1029,7 +1076,8 @@ export class BigSheetStore {
     // Writing what is already there (the same zoom, the same column width) is not a change.
     const differs = LAYOUT_KEYS.some((key) => key in patch && JSON.stringify(patch[key]) !== JSON.stringify(info.layout[key]));
     if (!differs) return;
-    if (!("lt" in patch)) patch = { ...patch, lt: this.stampLayout(tab, patch) };
+    const local = !("lt" in patch);
+    if (local) patch = { ...patch, lt: this.stampLayout(tab, patch) };
     for (const key of LAYOUT_KEYS) {
       if (!(key in patch)) continue;
       const value = patch[key];
@@ -1043,6 +1091,7 @@ export class BigSheetStore {
     }
     this.touch(this.key(tab, 0));
     this.emit();
+    if (local) this.onLocalChange?.({ kind: "layout", tab: this.tabRoots[tab].id });
   }
 
   /**
@@ -1256,6 +1305,8 @@ export class BigSheetStore {
     this.touch(this.key(tab, 0));
     finish();
     this.emit();
+    this.onLocalChange?.({ kind: "axis", tab: this.tabRoots[tab].id });
+    this.onLocalChange?.({ kind: "layout", tab: this.tabRoots[tab].id });
   }
 
   private async insertRows(tab: number, edit: StructEdit): Promise<void> {
@@ -1383,6 +1434,7 @@ export class BigSheetStore {
   }
 
   private changeTab(tab: number, patch: Partial<Pick<RootTab, "name" | "color" | "hidden">>): void {
+    this.reportMetaSoon();
     const finish = this.beginUndoableChange();
     const stamp = this.clock.next();
     const st = { ...(this.tabRoots[tab].st ?? {}) };
@@ -1411,6 +1463,7 @@ export class BigSheetStore {
 
   /** Adds an empty tab at the end and returns its index. It exists in memory until saved. */
   addTab(name: string): number {
+    this.reportMetaSoon();
     const finish = this.beginUndoableChange();
     const index = this.tabs.length;
     const rows = 200;
@@ -1442,6 +1495,7 @@ export class BigSheetStore {
    * must be saved first, so that what is copied is what the sheet holds.
    */
   duplicateTab(tab: number, name: string): number {
+    this.reportMetaSoon();
     const info = this.tabs[tab];
     if ([...this.dirty].some((key) => key.startsWith(`${tab}:`))) throw new Error("Save your changes first, then copy the tab.");
     const finish = this.beginUndoableChange();
@@ -1483,6 +1537,7 @@ export class BigSheetStore {
    */
   remapTabs(order: number[]): void {
     if (order.length === 0) throw new Error("A workbook needs at least one tab.");
+    this.reportMetaSoon();
     const finish = this.beginUndoableChange();
     this.remapTabsRaw(order);
     finish();
@@ -1780,6 +1835,13 @@ export function colsOfAxis(axis: AxisState): { ids: string[]; seq: NonNullable<T
   for (const [key, [origin, stamp]] of Object.entries(axis.origins)) o[key.slice(0, -2)] = [origin ? origin.slice(0, -2) : "", stamp];
   return { ids: axis.order.map((run) => run[0]), seq: { o, d: axis.deleted.map((run) => run[0]) } };
 }
+
+/** A change made in this store, as live collaboration sends it (by id). */
+export type LocalChange =
+  | { kind: "cells"; cells: { tab: string; row: string; col: string }[] }
+  | { kind: "axis"; tab: string }
+  | { kind: "layout"; tab: string }
+  | { kind: "meta" };
 
 /** The cell without its stamp (to tell a real change from a re-stamp). */
 function withoutStamp(cell: WorkbookCell | undefined): WorkbookCell | undefined {

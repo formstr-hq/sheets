@@ -92,6 +92,14 @@ export const LIGHT_THEME: GridTheme = {
   loading: "#f3f4f6",
 };
 
+/** Someone else's selected cell (live collaboration). */
+export interface RemoteCursor {
+  row: number;
+  col: number;
+  color: string;
+  label: string;
+}
+
 export interface GridOptions {
   data: GridData;
   rowHeight?: number;
@@ -131,6 +139,8 @@ export interface GridOptions {
   onReferenceDrag?(from: Cell, to: Cell): void;
   /** The pictures floating over the sheet. */
   images?(): readonly GridImage[];
+  /** Other people's selected cells (live collaboration), drawn as an outline in their colour with their name. */
+  remoteCursors?(): readonly RemoteCursor[];
   /** A picture was moved or resized (the new place), or deleted with Delete/Backspace (null). */
   onImageChange?(id: string, change: Omit<GridImage, "id" | "src"> | null): void;
   /** Ctrl+wheel or Ctrl +/-/0 changed the zoom (1 = 100%). */
@@ -520,6 +530,7 @@ export class Grid {
         ctx.rect(cb.start, rb.start, cb.stop - cb.start, rb.stop - rb.start);
         ctx.clip();
         this.drawBlock(rb, cb, fonts);
+        this.drawRemoteCursors(rb, cb);
         this.drawSelection(rb, cb);
         ctx.restore();
       }
@@ -860,6 +871,32 @@ export class Grid {
     ctx.translate(left + w / 2, top + h / 2);
     ctx.rotate(angle);
     ctx.fillText(text, 0, 0);
+  }
+
+  private drawRemoteCursors(rb: Band, cb: Band): void {
+    const cursors = this.options.remoteCursors?.() ?? [];
+    if (cursors.length === 0) return;
+    const { ctx, theme } = this;
+    for (const cursor of cursors) {
+      if (cursor.row < rb.first || cursor.row >= rb.end || cursor.col < cb.first || cursor.col >= cb.end) continue;
+      const top = rb.pos[cursor.row - rb.first];
+      const left = cb.pos[cursor.col - cb.first];
+      const width = this.cols.size(cursor.col);
+      const height = this.rows.size(cursor.row);
+      ctx.strokeStyle = cursor.color;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(left + 1, top + 1, width - 2, height - 2);
+      // The name sits on the cell's top edge, like a tab.
+      ctx.font = `600 10px ${theme.font}`;
+      const label = cursor.label.length > 18 ? `${cursor.label.slice(0, 17)}…` : cursor.label;
+      const textWidth = ctx.measureText(label).width + 8;
+      const tagTop = Math.max(rb.start, top - 14);
+      ctx.fillStyle = cursor.color;
+      ctx.fillRect(left, tagTop, textWidth, 14);
+      ctx.fillStyle = "#ffffff";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, left + 4, tagTop + 7);
+    }
   }
 
   private drawSelection(rb: Band, cb: Band): void {

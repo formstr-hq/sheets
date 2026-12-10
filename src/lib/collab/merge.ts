@@ -13,8 +13,8 @@ import type { ChunkBody } from "../v2/chunks";
 import { formulaFromIds, hasIdRefs } from "../v2/idRefs";
 import { resolveChunks, type ChunkEntry, type FetchTabBody, type RootTab, type SheetRootV2 } from "../v2/root";
 import { compareStamps, type Stamp } from "./hlc";
-import { fromIdLayout, mergeLayouts, toIdLayout } from "./layoutMerge";
-import { idLookup, mergeAxis, positionLookup, withImplicitOrigins } from "./order";
+import { fromIdLayout, mergeLayouts, toIdLayout, type IdLayout } from "./layoutMerge";
+import { idLookup, mergeAxis, positionLookup, withImplicitOrigins, type AxisState } from "./order";
 
 export interface TheirVersion {
   root: SheetRootV2;
@@ -114,18 +114,11 @@ async function mergeTab(store: BigSheetStore, index: number, tab: RootTab, chunk
   const theirCols = padCols(tab.cols, Math.max(tab.cols?.length ?? 0, (head.colCount as number | undefined) ?? 0));
 
   // Order: rows and columns.
-  const rows = mergeAxis([store.rowAxis(index), withImplicitOrigins({ order: theirRuns, deleted: (theirSeq?.rows?.d ?? []) as RowRun[], origins: theirSeq?.rows?.o ?? {} })]);
-  const cols = colsOfAxis(mergeAxis([store.colAxis(index), colAxisOf(theirCols, theirSeq)]));
-  // Both run, whatever the first returns.
-  const rowsMoved = await store.applyRowOrder(index, rows.order);
-  const colsMoved = await store.applyColOrder(index, cols.ids);
-  const moved = rowsMoved || colsMoved;
-  if (moved) {
+  const theirRows = withImplicitOrigins({ order: theirRuns, deleted: (theirSeq?.rows?.d ?? []) as RowRun[], origins: theirSeq?.rows?.o ?? {} });
+  if (await mergeOrderInto(store, index, theirRows, colAxisOf(theirCols, theirSeq))) {
     outcome.changed = true;
     outcome.structure.push(index);
   }
-  const seq = { rows: { o: rows.origins, d: rows.deleted }, cols: cols.seq };
-  if (JSON.stringify(seq) !== JSON.stringify(store.tabs[index].layout.seq ?? {})) store.setSeq(index, seq);
 
   // Cells: only from chunks whose content I do not already hold.
   const rowAt = positionLookup(store.rowRuns(index));
@@ -154,20 +147,48 @@ async function mergeTab(store: BigSheetStore, index: number, tab: RootTab, chunk
     }
   }
 
-  // Layout: each side in ids (its own order), merged by stamp, back to positions in the merged order.
+  // Layout: their side in ids (their own order), merged by stamp, back to positions in the merged order.
   const theirLayout: TabLayout = {};
   for (const field of LAYOUT_FIELDS) if (head[field] !== undefined) (theirLayout as Record<string, unknown>)[field] = head[field];
   const theirRowId = idLookup(theirRuns);
+  if (await mergeLayoutInto(store, index, toIdLayout(theirLayout, { rowId: theirRowId, colId: (i) => theirCols[i] }), (head.lt as Record<string, Stamp> | undefined) ?? {})) outcome.changed = true;
+}
+
+/** Merges another side's row and column order into a tab (the order CRDT). Returns whether rows or columns moved. */
+export async function mergeOrderInto(store: BigSheetStore, index: number, theirRows: AxisState, theirCols: AxisState): Promise<boolean> {
+  const rows = mergeAxis([store.rowAxis(index), theirRows]);
+  const cols = colsOfAxis(mergeAxis([store.colAxis(index), theirCols]));
+  // Both run, whatever the first returns.
+  const rowsMoved = await store.applyRowOrder(index, rows.order);
+  const colsMoved = await store.applyColOrder(index, cols.ids);
+  const seq = { rows: { o: rows.origins, d: rows.deleted }, cols: cols.seq };
+  if (JSON.stringify(seq) !== JSON.stringify(store.tabs[index].layout.seq ?? {})) store.setSeq(index, seq);
+  return rowsMoved || colsMoved;
+}
+
+/** Merges another side's layout (in id form, with its stamps) into a tab. Returns whether the layout changed. */
+export async function mergeLayoutInto(store: BigSheetStore, index: number, theirs: IdLayout, theirStamps: Record<string, Stamp>): Promise<boolean> {
   const myRuns = store.rowRuns(index);
-  const myRowId = idLookup(myRuns);
   const myCols = padCols(store.tabs[index].colIds, store.tabs[index].cols);
   const merged = mergeLayouts(
-    { layout: toIdLayout(store.tabs[index].layout, { rowId: myRowId, colId: (i) => myCols[i] }), lt: store.tabs[index].layout.lt ?? {} },
-    { layout: toIdLayout(theirLayout, { rowId: theirRowId, colId: (i) => theirCols[i] }), lt: (head.lt as Record<string, Stamp> | undefined) ?? {} },
+    { layout: toIdLayout(store.tabs[index].layout, { rowId: idLookup(myRuns), colId: (i) => myCols[i] }), lt: store.tabs[index].layout.lt ?? {} },
+    { layout: theirs, lt: theirStamps },
   );
   const myColAt = colLookup(myCols);
   const positions = fromIdLayout(merged.layout, { rowIndex: positionLookup(myRuns), colIndex: (id) => myColAt.get(id) ?? -1 });
   const before = JSON.stringify(store.tabs[index].layout);
   await store.putMergedLayout(index, { ...positions, lt: merged.lt });
-  if (JSON.stringify(store.tabs[index].layout) !== before) outcome.changed = true;
+  return JSON.stringify(store.tabs[index].layout) !== before;
+}
+
+/**
+ * Takes one cell named by ids (a live change, or a cell of another version). Its formula may be in id form.
+ * Returns its position when the store changed, null otherwise (older, or its row/column is gone).
+ */
+export async function mergeCellById(store: BigSheetStore, index: number, rowId: string, colId: string, cell: WorkbookCell): Promise<{ row: number; col: number } | null> {
+  const row = positionLookup(store.rowRuns(index))(rowId);
+  const col = padCols(store.tabs[index].colIds, store.tabs[index].cols).indexOf(colId);
+  if (row < 0 || col < 0) return null;
+  const a1 = cell.formula && hasIdRefs(cell.formula) ? { ...cell, formula: formulaFromIds(cell.formula, store.refContext(index)) } : cell;
+  return (await store.mergeCell(index, row, col, a1)) ? { row, col } : null;
 }

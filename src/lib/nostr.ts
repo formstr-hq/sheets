@@ -219,6 +219,21 @@ export function subscribeCollab(
   return () => handle.unobserve();
 }
 
+/** Live events of a collaborative sheet's room (ephemeral; only what arrives from now on). */
+export function subscribeLive(relays: string[], room: string, onEvent: (event: Event) => void): () => void {
+  const handle = dataLayer.observe(
+    [{ kinds: [21460], "#a": [room], since: Math.floor(Date.now() / 1000) - 5 }],
+    { onEvent: (event) => onEvent(event as Event) },
+    { relays },
+  );
+  return () => handle.unobserve();
+}
+
+/** Sends an event to relays without waiting for anyone to confirm (live events: a missed one comes with the next save). */
+export function sendQuietly(event: Event, relays: string[]): void {
+  void dataLayer.publishEvent(event, { relays: mergeRelays(relays) }).catch(() => undefined);
+}
+
 /** The user's Blossom servers (BUD-03 kind 10063). Empty when they have not set any. */
 export async function fetchBlossomServers(relays: string[], pubkey: string): Promise<string[]> {
   const event = await fetchLatestEvent(
