@@ -41,6 +41,8 @@ import { collectReferencedPubkeys } from "../lib/workbook";
 import { exportActiveSheetCsv, exportSpreadsheet } from "../lib/xlsx";
 import { formatRelativeTime, shortNpub } from "../lib/utils";
 import type { LibraryEntry, SaveState, SheetDocument } from "../lib/types";
+import { canWrite, isCollab } from "../lib/collab/sheetCollab";
+import type { TheirVersion } from "../lib/collab/merge";
 
 type RemoteUpdate = { doc: SheetDocument; event: Event };
 
@@ -160,7 +162,9 @@ export function Editor() {
   /** Goes up with every title edit, so a save can tell that the title changed while it was running. */
   const titleSeqRef = useRef(0);
 
-  const canEdit = !!entry?.editKey;
+  const canEdit = !!entry && canWrite(entry);
+  /** Collaborative sheets: other writers' versions for the grid to merge (docs/collaboration.md). */
+  const [incoming, setIncoming] = useState<TheirVersion[]>([]);
 
   const updateSaveState = useCallback((next: SaveState) => {
     saveStateRef.current = next;
@@ -176,7 +180,8 @@ export function Editor() {
     const store = storeRef.current;
     if (!store) return { ...currentDoc, updatedAt };
     const built = await store.toDocument();
-    return { ...built, title: currentDoc.title, createdAt: currentDoc.createdAt, updatedAt };
+    // The store holds the title: a merge may have changed it (newest stamp wins).
+    return { ...built, title: built.title || currentDoc.title, createdAt: currentDoc.createdAt, updatedAt };
   }, []);
 
   const markDirty = useCallback(() => {
@@ -303,6 +308,14 @@ export function Editor() {
       save: () => saveNowRef.current(),
       saving: saveState === "saving",
       unsaved: saveState === "draft",
+      // A merge may bring a newer title.
+      onMerged: () => {
+        const merged = storeRef.current?.root.title;
+        if (merged && documentRef.current && merged !== documentRef.current.title) {
+          documentRef.current = { ...documentRef.current, title: merged };
+          setTitle(merged);
+        }
+      },
     }),
     [handleGridDirty, saveState],
   );
@@ -354,6 +367,7 @@ export function Editor() {
     setSheetDocument(null);
     documentRef.current = null;
     setTitle("");
+    setIncoming([]);
     storeRef.current = null;
     updateSaveState("idle");
     if (saveTimerRef.current) {
@@ -370,6 +384,7 @@ export function Editor() {
         setSheetDocument(doc);
         documentRef.current = doc;
         setTitle(doc.title);
+        setIncoming(result.versions ?? []);
         lastEventAtRef.current = result.event
           ? result.event.created_at * 1000
           : currentEntry.lastEventAt;
@@ -402,6 +417,10 @@ export function Editor() {
         setTooLarge(err instanceof SheetTooLargeToOpenError ? err.size : null);
         setBigRoot(err instanceof SheetTooLargeToOpenError ? (err.root ?? null) : null);
         if (err instanceof SheetTooLargeToOpenError && err.root) setTitle(err.root.title);
+        // A collaborative sheet opened in large-sheet mode merges the other writers' versions there.
+        if (err instanceof SheetTooLargeToOpenError && isCollab(currentEntry)) {
+          void library.collabVersions(currentEntry).then((versions) => !cancelled && setIncoming(versions)).catch(() => {});
+        }
         setError(err instanceof Error ? err.message : "Couldn't open this spreadsheet.");
         setLoading(false);
       });
@@ -428,6 +447,12 @@ export function Editor() {
     const currentEntry = entryRef.current;
     if (!currentEntry) return;
     return library.subscribeToEntry(currentEntry, (event) => {
+      // Collaborative sheets merge what arrives; nobody is asked to choose between versions.
+      if (isCollab(currentEntry)) {
+        const version = library.readIncoming(entryRef.current ?? currentEntry, event);
+        if (version) setIncoming((list) => (list.some((v) => v.eventId === version.eventId) ? list : [...list, version]));
+        return;
+      }
       if (event.id === lastEventIdRef.current) return;
       if (saveInFlightRef.current || applyingRemoteRef.current) return;
       if (lastEventAtRef.current && event.created_at * 1000 <= lastEventAtRef.current) return;
@@ -507,9 +532,10 @@ export function Editor() {
   }, [buildCurrentWorkbook, library.saveDocument]);
 
   const handleTitleChange = (value: string) => {
-    if (!entryRef.current?.editKey) return;
+    if (!entryRef.current || !canWrite(entryRef.current)) return;
     setTitle(value);
     if (!value.trim()) return;
+    storeRef.current?.setTitle(value);
     if (documentRef.current) {
       if (documentRef.current.title === value) return; // the same title again is no edit
       documentRef.current = { ...documentRef.current, title: value };
@@ -860,7 +886,7 @@ export function Editor() {
       )}
 
       {error && bigRoot && entry ? (
-        <BigSheetView entry={entry} root={bigRoot} onStatus={setBigStatus} />
+        <BigSheetView entry={entry} root={bigRoot} onStatus={setBigStatus} incoming={incoming} />
       ) : error && tooLarge ? (
         <div className="editor-error editor-error-inline">
           <AlertTriangle size={24} />
@@ -909,7 +935,7 @@ export function Editor() {
           <p>Decrypting your sheet…</p>
         </div>
       ) : (
-        <BigSheetView entry={entry} document={sheetDocument} host={gridHost} />
+        <BigSheetView entry={entry} document={sheetDocument} host={gridHost} incoming={incoming} />
       )}
 
       <footer className="editor-statusbar">

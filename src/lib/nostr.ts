@@ -194,6 +194,26 @@ export function subscribeSheet(
   return () => handle.unobserve();
 }
 
+/** Every writer's versions of a collaborative sheet, and its roster, as they arrive (docs/collaboration.md). */
+export function subscribeCollab(
+  relays: string[],
+  anchor: string,
+  sheetId: string,
+  onEvent: (event: Event) => void,
+): () => void {
+  const coordinate = `${KIND_SHEET}:${anchor}:${sheetId}`;
+  const handle = dataLayer.observe(
+    [
+      { kinds: [KIND_SHEET], "#a": [coordinate] },
+      { kinds: [KIND_SHEET], authors: [anchor], "#d": [sheetId] },
+      { kinds: [33463], authors: [anchor], "#d": [sheetId] },
+    ],
+    { onEvent: (event) => onEvent(event as Event) },
+    { relays },
+  );
+  return () => handle.unobserve();
+}
+
 /** The user's Blossom servers (BUD-03 kind 10063). Empty when they have not set any. */
 export async function fetchBlossomServers(relays: string[], pubkey: string): Promise<string[]> {
   const event = await fetchLatestEvent(

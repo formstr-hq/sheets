@@ -48,6 +48,8 @@ import { BigSheetToolbar, shiftDecimals, type StylePatch } from "./BigSheetToolb
 import { useLibrary } from "../providers/LibraryProvider";
 import { useToast } from "../providers/ToastProvider";
 import { cx } from "../lib/utils";
+import { mergeVersion, type TheirVersion } from "../lib/collab/merge";
+import { canWrite } from "../lib/collab/sheetCollab";
 
 export type BigStatus = "loading" | "saving" | "unsaved" | "saved";
 
@@ -159,10 +161,16 @@ export function BigSheetView({
   document,
   host,
   onStatus,
+  incoming,
 }: {
   entry: LibraryEntry;
   root?: SheetRootV2;
   document?: WorkbookDocument;
+  /**
+   * Collaborative sheets: other writers' versions to merge in (docs/collaboration.md). The list may grow while the
+   * sheet is open (as versions arrive); each is merged once.
+   */
+  incoming?: TheirVersion[];
   /** A big sheet reports what it is doing (downloading rows, saving, waiting to be saved) so the page can show it. */
   onStatus?: (status: BigStatus) => void;
   /** The editor around a small sheet: it owns saving, so the grid reports to it (and asks it to save). */
@@ -173,6 +181,8 @@ export function BigSheetView({
     saving: boolean;
     /** The sheet was never saved (a draft): Save stays available even before anything is edited. */
     unsaved?: boolean;
+    /** Another writer's version was merged in (the title may have changed). */
+    onMerged?: () => void;
   };
 }) {
   const library = useLibrary();
@@ -227,7 +237,7 @@ export function BigSheetView({
   const refBase = useRef<string | null>(null);
   /** How far the cell editor's text is scrolled sideways (the colour layer follows it). */
   const [editScroll, setEditScroll] = useState(0);
-  const canEdit = BIG_SHEET_EDITING && !!entry.editKey;
+  const canEdit = BIG_SHEET_EDITING && canWrite(entry);
   // The grid's callbacks are created once, so they read the latest state through these refs.
   const live = useRef({ canEdit, editing, painting, tab });
   live.current = { canEdit, editing, painting, tab };
@@ -496,6 +506,48 @@ export function BigSheetView({
     // The tab is read through `live`; switching tabs calls setData below, not a rebuild.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, store]);
+
+  // --- other writers' versions (docs/collaboration.md) ----------------------------------------------------------
+  // Merged one at a time, after any formula work still running. Only the formulas that read merged cells (and those of
+  // tabs whose rows or columns moved) are recalculated. What changes is an ordinary edit: autosave puts it in my version.
+  const mergedIds = useRef(new Set<string>());
+  useEffect(() => {
+    if (!ready || !incoming?.length) return;
+    const fresh = incoming.filter((version) => !mergedIds.current.has(version.eventId));
+    if (fresh.length === 0) return;
+    for (const version of fresh) mergedIds.current.add(version.eventId);
+    const job = refreshQueue.current.then(async () => {
+      for (const version of fresh) {
+        try {
+          const openId = store.tabRoot(live.current.tab)?.id;
+          const outcome = await mergeVersion(store, version);
+          if (!outcome.changed) continue;
+          if (outcome.tabs || outcome.structure.length > 0) index.forget();
+          const areas: ChangedRect[] = outcome.cells.map((cell) => pointRect(cell));
+          for (const moved of outcome.structure) {
+            const info = store.tabs[moved];
+            areas.push({ tab: moved, r1: 0, c1: 0, r2: Math.max(0, info.rows - 1), c2: Math.max(0, info.cols - 1) });
+          }
+          if (areas.length > 0) await refreshDependents(store, index, areas, undefined, true);
+          const next = Math.max(0, openId ? store.tabIndexById(openId) : 0);
+          const grid = gridRef.current;
+          if (grid) {
+            // The open tab moved to another place in the list: the grid has to read the new one.
+            if (next !== live.current.tab) grid.setData(tabData(store, next));
+            applyLayout(grid, store, next);
+          }
+          setTab(next);
+          setVersion((n) => n + 1);
+          host?.onMerged?.();
+        } catch (error) {
+          mergedIds.current.delete(version.eventId); // try again when it comes round again
+          toast(error instanceof Error ? `Couldn't merge a collaborator's changes: ${error.message}` : "Couldn't merge a collaborator's changes.", "error");
+        }
+      }
+    });
+    refreshQueue.current = job.catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, incoming, store]);
 
   const switchTab = (index: number) => {
     setTab(index);
@@ -1019,7 +1071,9 @@ export function BigSheetView({
       uploadProgress.dismiss();
       saved = true;
       // Files this save replaced are removed from the servers, signed with the sheet's edit key (no prompt, never blocks).
-      void deleteBlobs(store.publishedBlobs(), { signer: target.signer }).catch(() => {});
+      // Not on collaborative sheets: another writer's version may still point at those files.
+      const replaced = store.publishedBlobs();
+      if (!entry.collab) void deleteBlobs(replaced, { signer: target.signer }).catch(() => {});
       if (!auto) toast("Saved.", "success");
     } catch (error) {
       uploadProgress.dismiss();
