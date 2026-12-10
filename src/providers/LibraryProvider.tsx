@@ -102,7 +102,7 @@ import {
   type SheetKeys,
   type Version,
 } from "../lib/collab/versions";
-import { entryFromInvitation, entryFromLinkKeys, linkKeys } from "../lib/collab/sharing";
+import { entryFromInvitation, entryFromLinkKeys, latestInvitations, linkKeys } from "../lib/collab/sharing";
 import { canWrite, fetchCollabState, isCollab, myAuthor, sheetKeysOf, storedWriterSecret, writerFor } from "../lib/collab/sheetCollab";
 import type { TheirVersion } from "../lib/collab/merge";
 
@@ -352,15 +352,8 @@ async function loadInvitationEntries(signer: ActiveSigner, pubkey: string, relay
       // Storage full: they are opened again next time.
     }
   }
-  const latest = new Map<string, { invitation: Invitation; sender: string; createdAt: number }>();
-  for (const wrap of wraps) {
-    const item = opened[wrap.id];
-    if (!item) continue;
-    const key = `${item.sender}:${item.invitation.sheetId}`;
-    const known = latest.get(key);
-    if (!known || item.createdAt > known.createdAt) latest.set(key, item);
-  }
-  return [...latest.values()].flatMap((item) => entryFromInvitation(item.invitation, item.sender, item.createdAt) ?? []);
+  const received = wraps.flatMap((wrap) => opened[wrap.id] ?? []);
+  return latestInvitations(received).flatMap((item) => entryFromInvitation(item.invitation, item.sender, item.createdAt) ?? []);
 }
 
 async function loadGrantEntries(
@@ -1017,6 +1010,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   /** The roster each open collaborative sheet was last read with: incoming versions are checked against it. */
   const rostersRef = useRef(new Map<string, Roster | null>());
+  /** When each sheet's newest roster was published (seconds): a new one must be later. */
+  const rosterAtRef = useRef(new Map<string, number>());
 
   const theirVersion = useCallback(
     (version: Version): TheirVersion => ({
@@ -1037,6 +1032,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const state = await fetchCollabState(mergeRelays(relays, entry.relayHints ?? []), entry);
       if (state.lockedOut && !entry.editKey) throw new Error("The owner removed your access to this sheet.");
       rostersRef.current.set(entry.coordinate, state.roster);
+      rosterAtRef.current.set(entry.coordinate, Math.max(rosterAtRef.current.get(entry.coordinate) ?? 0, state.rosterAt));
       const mine = myAuthor(entry);
       const own = state.versions.find((version) => version.author === mine);
       if (local?.pending || (local && state.versions.length === 0)) {
@@ -1067,6 +1063,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       if (!isCollab(entry)) return [];
       const state = await fetchCollabState(mergeRelays(relays, entry.relayHints ?? []), entry);
       rostersRef.current.set(entry.coordinate, state.roster);
+      rosterAtRef.current.set(entry.coordinate, Math.max(rosterAtRef.current.get(entry.coordinate) ?? 0, state.rosterAt));
       const mine = myAuthor(entry);
       return state.versions.filter((version) => version.author !== mine && version.author !== except).map(theirVersion);
     },
@@ -1084,6 +1081,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         const known = rostersRef.current.get(entry.coordinate);
         const next = currentRoster([event], keys)?.roster;
         if (next && (!known || next.epoch >= known.epoch)) rostersRef.current.set(entry.coordinate, next);
+        rosterAtRef.current.set(entry.coordinate, Math.max(rosterAtRef.current.get(entry.coordinate) ?? 0, event.created_at));
         return null;
       }
       const version = readVersion(event, keys);
@@ -1476,6 +1474,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       // Known from opening the sheet (and kept current by its subscription): no wait on the relays.
       if (rostersRef.current.has(entry.coordinate)) return rostersRef.current.get(entry.coordinate) ?? fresh();
       const state = await fetchCollabState(mergeRelays(relays, entry.relayHints ?? []), entry, 5000);
+      rosterAtRef.current.set(entry.coordinate, Math.max(rosterAtRef.current.get(entry.coordinate) ?? 0, state.rosterAt));
       return state.roster ?? fresh();
     },
     [relays],
@@ -1483,9 +1482,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const publishRoster = useCallback(
     async (entry: LibraryEntry, roster: Roster) => {
-      const event = buildRosterEvent({ keys: sheetKeysOf(entry), roster, anchorSecret: entry.editKey as string });
+      // Strictly after the roster it replaces: relays keep one per sheet, and a tie may go to the older one.
+      const createdAt = Math.max(Math.floor(Date.now() / 1000), (rosterAtRef.current.get(entry.coordinate) ?? 0) + 1);
+      const event = buildRosterEvent({ keys: sheetKeysOf(entry), roster, anchorSecret: entry.editKey as string, createdAt });
       await publishEvent(event, mergeRelays(relays, entry.relayHints ?? []));
       rostersRef.current.set(entry.coordinate, roster);
+      rosterAtRef.current.set(entry.coordinate, createdAt);
     },
     [relays],
   );
@@ -1558,6 +1560,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const { editKey, collab } = ownerOnly(entry);
       const where = mergeRelays(relays, entry.relayHints ?? []);
       const state = await fetchCollabState(where, entry);
+      rosterAtRef.current.set(entry.coordinate, Math.max(rosterAtRef.current.get(entry.coordinate) ?? 0, state.rosterAt));
       const before = state.roster ?? { v: 1 as const, epoch: collab.epoch, mode: collab.mode ?? "invited", members: [] };
       const epoch = Math.max(before.epoch, collab.epoch) + 1;
       const viewKey = generateDocKeys().viewKey;

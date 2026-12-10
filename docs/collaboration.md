@@ -17,7 +17,7 @@ not what the sheet holds.** Nothing is sorted, nothing is loaded whole.
 | --- | --- | --- |
 | **anchor key** (the sheet's `editKey`) | the owner only | Signs the owner's version and the roster. Its public key is the sheet's address: `33460:<anchor>:<sheetId>`. |
 | **view key** of epoch *e* | members, and anyone with a link | NIP-44 key for everything about the sheet: versions, roster, live events. Replaced when someone is removed (a new epoch). |
-| **author key** | one per (person, sheet) | Signs that person's version and live events, so relays see an unlinkable per-sheet pseudonym, never the person. Kept in the person's library entry. |
+| **author key** | one per (person, sheet) | Signs that person's version and live events, so relays see an unlinkable per-sheet pseudonym, never the person. The app keeps it on the device; it may also ride in the person's own version as `wk` (below). |
 | **link write key** | holders of the edit link | Lets someone without an invitation write, when the owner has turned on "anyone with the edit link can edit". Replaced to revoke edit links without touching the view key. |
 
 Sheets created before collaboration (one shared `editKey` signing one event) keep working as they did.
@@ -40,9 +40,13 @@ writer's author key. Tags: `["d", sheetId]`, `["a", "33460:<anchor>:<sheetId>"]`
   "refs": "id",                       // formulas are always stored by id in v3
   "stamps": { "title": "<stamp>", "tabs": { "<tabId>": { "name": "<stamp>", … } }, "deletedTabs": { "<tabId>": "<stamp>" } },
   "seen": { "<author pubkey>": "<event id>" },   // other writers' versions already merged into this one
-  "author": { /* attestation, see below */ }
+  "author": { /* attestation, see below */ },
+  "wk": "<the author key, NIP-44 encrypted by the person to themselves>"   // optional
 }
 ```
+
+`wk` lets a person find their author key again on another device or in another program (the SDK writes it):
+only their own account can decrypt it, and a reader checks that it opens to the key that signed the version.
 
 No writer can overwrite another's slot; the sheet is the merge of every accepted slot.
 
@@ -57,12 +61,15 @@ No writer can overwrite another's slot; the sheet is the merge of every accepted
 ```
 
 Clients use the roster with the greatest `epoch`, then `created_at`. No roster: a single-writer sheet.
+A new roster is published with a `created_at` strictly after the one it replaces: relays keep one per sheet,
+and of two with the same `created_at` they may keep either.
 
 ### Attestation (inside each version and live event, never published on its own)
 
 Ties an author key to a person without telling relays: a kind `27460` event signed by the person's real
 key with tag `["d", "<sheetId>:<author pubkey>"]` and empty content. Link writers (no invitation) instead
-carry a signature by the **link write key** over the same `d` value. A version is accepted when:
+carry a signature by the **link write key** over the same `d` value; that includes someone signed in who
+has the sheet from an edit link, since the roster lets the link write, not them by name. A version is accepted when:
 
 - it is the anchor key's slot (the owner), or
 - its attestation is signed by a roster `editor`, or
@@ -72,7 +79,8 @@ carry a signature by the **link write key** over the same `d` value. A version i
 
 The owner sends each member the sheet's address, view keys (every epoch they may read) and role, sealed
 and gift-wrapped, so relays learn neither the sender nor the sheet. Removing someone sends the new
-epoch's key to everyone who stays. (Kind `33461` grants from older versions are still read.)
+epoch's key to everyone who stays. Per sender and sheet the newest invitation counts; within the same second
+the later epoch wins (a removal always comes with a new epoch). (Kind `33461` grants from older versions are still read.)
 
 ### Live events — kind `21460` (ephemeral)
 
@@ -101,10 +109,13 @@ Given my store and another accepted version:
 
 1. **Already merged?** If my root's `seen[author]` is that version's event id, skip it.
 2. **Tabs**: union by tab id; a deleted-tab stamp removes a tab; name/colour/order/hidden by newest stamp.
-3. **Row and column order** come from the chunk lists' `runs` (no download): the deleted ids of both
-   sides are removed, ids only they have are inserted after the nearest preceding id both have
-   (run-level, so cost follows the number of runs, which only inserts create). Concurrent inserts at one
-   place are ordered by id, the same on every client.
+3. **Row and column order** come from the chunk lists' `runs` (no download) and each tab's order record
+   (`seq`: the origin of every inserted run, `[id it was inserted after, stamp]`, and the deleted ids). The
+   order is a sequence CRDT (RGA) over runs: every run sits after its origin, runs with the same origin
+   newest first, deleted ids kept as invisible placeholders so what was inserted next to them keeps its
+   place. Cost follows the number of runs, which only inserts create, not the number of rows. An insert or
+   delete also records where the id after it was (an origin with no stamp), so no other version can read a
+   different origin for that id from its own order.
 4. **Cells**: only chunks whose plaintext hash I do not already hold are downloaded. Each of their
    cells is looked up by (row id, column id) in my store; the one with the newer stamp is kept (equal
    stamps: compare the JSON, so every client picks the same). Cells in deleted rows or columns are dropped.

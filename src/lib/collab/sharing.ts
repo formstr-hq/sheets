@@ -22,6 +22,26 @@ export function linkKeys(entry: LibraryEntry, mode: "view" | "edit"): Record<str
   return keys;
 }
 
+export interface ReceivedInvitation {
+  invitation: Invitation;
+  sender: string;
+  createdAt: number;
+}
+
+/**
+ * The invitation that counts for each sender and sheet: the newest; within the same second, the later epoch (removing
+ * someone always moves the sheet to a new epoch, so the news that access ended wins over the invitation before it).
+ */
+export function latestInvitations<T extends ReceivedInvitation>(items: Iterable<T>): T[] {
+  const latest = new Map<string, T>();
+  for (const item of items) {
+    const key = `${item.sender}:${item.invitation.sheetId}`;
+    const known = latest.get(key);
+    if (!known || item.createdAt > known.createdAt || (item.createdAt === known.createdAt && (item.invitation.epoch ?? 0) > (known.invitation.epoch ?? 0))) latest.set(key, item);
+  }
+  return [...latest.values()];
+}
+
 /** The entry a collaborative link stands for, or null when the keys are not a collaborative link. */
 export function entryFromLinkKeys(keys: Record<string, string>, at: { id: string; anchor: string; relays?: string[] }): LibraryEntry | null {
   if (!keys.epoch || !isHexKey(keys.viewKey)) return null;

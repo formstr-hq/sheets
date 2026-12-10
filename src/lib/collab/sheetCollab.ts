@@ -85,7 +85,7 @@ export function myAuthor(entry: Pick<LibraryEntry, "coordinate" | "editKey" | "e
  * person signs an attestation (one signer prompt). The owner signs with the anchor key and needs no attestation.
  */
 export async function writerFor(
-  entry: Pick<LibraryEntry, "coordinate" | "id" | "editKey" | "collab">,
+  entry: Pick<LibraryEntry, "coordinate" | "id" | "editKey" | "collab" | "source">,
   signer: PersonSigner | null,
 ): Promise<{ secret: string; attestation?: Event }> {
   if (entry.editKey) return { secret: entry.editKey };
@@ -93,7 +93,10 @@ export async function writerFor(
   const author = publicKeyOf(stored.secret);
   const valid = stored.attestation?.tags.some((tag) => tag[0] === "d" && tag[1] === `${entry.id}:${author}`);
   if (!valid) {
-    if (signer) stored.attestation = await attestAsPerson(signer, entry.id, author);
+    // Someone who has the sheet from an edit link writes as the link even when signed in: the roster lets the link
+    // write, not them by name, so a version they vouched for themselves would be turned away.
+    if (entry.source === "link" && entry.collab?.linkWriteKey) stored.attestation = attestWithLink(entry.collab.linkWriteKey, entry.id, author);
+    else if (signer) stored.attestation = await attestAsPerson(signer, entry.id, author);
     else if (entry.collab?.linkWriteKey) stored.attestation = attestWithLink(entry.collab.linkWriteKey, entry.id, author);
     else throw new Error("Sign in to edit this sheet.");
     saveWriter(entry.coordinate, stored);
@@ -109,6 +112,8 @@ export interface CollabState {
   versions: Version[];
   /** A newer roster exists that we cannot read: we were removed from the sheet. */
   lockedOut: boolean;
+  /** When the newest roster was published (seconds; 0 for none): the next one must be later, or relays may keep this one. */
+  rosterAt: number;
 }
 
 export async function fetchCollabState(relays: string[], entry: LibraryEntry, timeoutMs = 7000): Promise<CollabState> {
@@ -128,5 +133,5 @@ export async function fetchCollabState(relays: string[], entry: LibraryEntry, ti
   const rosters = events.filter((event) => event.kind === KIND_ROSTER);
   const versions = events.filter((event) => event.kind === KIND_SHEET);
   const roster = currentRoster(rosters, keys)?.roster ?? null;
-  return { roster, versions: latestAccepted(versions, keys, roster), lockedOut: lockedOut(rosters, keys) };
+  return { roster, versions: latestAccepted(versions, keys, roster), lockedOut: lockedOut(rosters, keys), rosterAt: Math.max(0, ...rosters.map((event) => event.created_at)) };
 }
