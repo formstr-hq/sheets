@@ -8,7 +8,8 @@
 
 import type { WorkbookCell } from "../workbook";
 import { colLookup, legacyRows, padCols, type RowRun } from "../workbook/ids";
-import { colAxisOf, colsOfAxis, type BigSheetStore, type TabLayout } from "../v2/bigSheet";
+import type { BigSheetStore, TabLayout } from "../v2/bigSheet";
+import { colAxisOf, colsOfAxis } from "./rules";
 import type { ChunkBody } from "../v2/chunks";
 import { formulaFromIds, hasIdRefs } from "../v2/idRefs";
 import { resolveChunks, type ChunkEntry, type FetchTabBody, type RootTab, type SheetRootV2 } from "../v2/root";

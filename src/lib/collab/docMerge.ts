@@ -4,7 +4,7 @@
 
 import type { WorkbookCell, WorkbookDocument, WorkbookSheet } from "../workbook";
 import { legacyCols, legacyRows, padCols, padRuns, rowCountOf, type RowRun } from "../workbook/ids";
-import { colAxisOf, colsOfAxis, theirsWins } from "../v2/bigSheet";
+import { colAxisOf, colsOfAxis, theirsWins } from "./rules";
 import type { TabLayout } from "../v2/bigSheet";
 import { ArrayAxis, RunAxis, formulaFromIds, formulaToIds, hasIdRefs, type TabAxes } from "../v2/idRefs";
 import { compareStamps, type Stamp } from "./hlc";
