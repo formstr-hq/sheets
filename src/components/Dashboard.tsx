@@ -338,7 +338,7 @@ export function Dashboard() {
           <div>
             <span className="eyebrow">Your library</span>
             <h1>Sheets</h1>
-            <p>Private grids, encrypted on the relays you choose.</p>
+            <p>Private grids, encrypted on your device and stored on servers you choose.</p>
           </div>
           <div className="dashboard-actions">
             <label className="search-field">
@@ -430,7 +430,7 @@ export function Dashboard() {
             <p>
               {search
                 ? "Try a different title or clear the search."
-                : "Start from scratch or borrow a template. Every cell is encrypted before it touches a relay."}
+                : "Start from scratch or borrow a template. Every cell is encrypted before it leaves this device."}
             </p>
             <div className="empty-actions">
               <button type="button" className="btn btn-primary" onClick={() => setNewOpen(true)}>
@@ -587,7 +587,7 @@ export function Dashboard() {
         title={deleteTarget?.role === "owner" ? "Delete this spreadsheet?" : "Remove from your sheets?"}
         subtitle={
           deleteTarget?.role === "owner"
-            ? "A deletion request is published to relays. People who already opened it may still hold copies."
+            ? "A deletion request is published to relays. Its encrypted files stay on your storage servers, and people who already opened it may still hold copies."
             : "This only removes it from your library. The owner's access grants are unchanged."
         }
         size="sm"

@@ -1,4 +1,4 @@
-import { ArrowRight, LockKeyhole, Sparkles, Users, Zap } from "lucide-react";
+import { ArrowRight, HardDrive, LockKeyhole, Sparkles, Users } from "lucide-react";
 import { Logo } from "./Logo";
 
 export function Landing({ onOpen }: { onOpen: () => void }) {
@@ -32,9 +32,9 @@ export function Landing({ onOpen }: { onOpen: () => void }) {
               to <em>you</em>.
             </h1>
             <p className="hero-lede">
-              Formula-rich grids, dropdowns, pills and collaboration — saved as
-              end-to-end encrypted Nostr events. Share a sheet with a person,
-              not a company.
+              Formula-rich grids, dropdowns, pills and collaboration — encrypted
+              on your device and stored on servers you choose. Share a sheet with
+              a person, not a company.
             </p>
             <div className="hero-actions">
               <button type="button" className="btn btn-primary btn-lg" onClick={onOpen}>
@@ -46,10 +46,10 @@ export function Landing({ onOpen }: { onOpen: () => void }) {
             </div>
             <div className="hero-trust">
               <span>
-                <LockKeyhole size={14} /> NIP-44 encrypted
+                <LockKeyhole size={14} /> End-to-end encrypted
               </span>
               <span>
-                <Zap size={14} /> Relay agnostic
+                <HardDrive size={14} /> Your own storage
               </span>
               <span>
                 <Users size={14} /> User-granted access
@@ -129,7 +129,7 @@ export function Landing({ onOpen }: { onOpen: () => void }) {
               <LockKeyhole size={16} />
               <div>
                 <strong>Only key holders</strong>
-                <span>Relays see ciphertext</span>
+                <span>Servers see only ciphertext</span>
               </div>
             </div>
             <div className="mock-sticker mock-sticker-share">
@@ -152,8 +152,9 @@ export function Landing({ onOpen }: { onOpen: () => void }) {
             </div>
             <h3>Encrypted before it leaves</h3>
             <p>
-              Every cell is encrypted with a random sheet key. Relays store
-              ciphertext, never your formulas or data.
+              Every cell is encrypted with the sheet's own key before it leaves
+              your device. Storage servers and relays hold ciphertext, never your
+              formulas or data.
             </p>
           </article>
           <article className="feature">
@@ -194,8 +195,11 @@ export function Landing({ onOpen }: { onOpen: () => void }) {
             <li>
               <span>02</span>
               <div>
-                <strong>Save encrypted events</strong>
-                <p>The sheet is NIP-44 encrypted and published to your relays.</p>
+                <strong>Store it encrypted</strong>
+                <p>
+                  Cells are encrypted and kept on your Blossom storage servers; a
+                  small encrypted pointer to them goes to your Nostr relays.
+                </p>
               </div>
             </li>
             <li>

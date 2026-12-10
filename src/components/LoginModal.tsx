@@ -499,8 +499,8 @@ export function LoginModal({ open, onClose }: { open: boolean; onClose: () => vo
           <div className="login-security">
             <LogoMark size={22} />
             <p>
-              Formstr never sees your private key. Sheets are encrypted with
-              NIP-44 and stored on relays you choose.
+              Formstr never sees your private key. Sheets are encrypted on your
+              device and stored on servers you choose.
             </p>
           </div>
         </div>

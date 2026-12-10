@@ -250,7 +250,7 @@ export function Editor() {
         setStorageOpen(true);
       }
       toast(
-        err instanceof Error ? err.message : "Saved on this device. We'll retry when relays respond.",
+        err instanceof Error ? err.message : "Saved on this device. We'll try again when your storage servers and relays respond.",
         "error",
       );
     } finally {
@@ -925,7 +925,7 @@ export function Editor() {
         title={entry.role === "owner" ? "Delete this spreadsheet?" : "Remove from your sheets?"}
         subtitle={
           entry.role === "owner"
-            ? "A deletion request is published to relays. People who already opened the sheet may still hold copies."
+            ? "A deletion request is published to relays. Its encrypted files stay on your storage servers, and people who already opened the sheet may still hold copies."
             : "This removes it from your library. The owner's access grants are unchanged."
         }
         size="sm"
