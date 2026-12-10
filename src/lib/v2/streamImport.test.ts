@@ -221,7 +221,10 @@ describe("importXlsxToBlossom", () => {
     const next = await store.save({ servers, signer, ...env });
     const again = new BigSheetStore(next, servers, env);
     await again.open();
-    expect(again.tabs[1].layout).toEqual({ columnWidths: { 2: 220 }, rowHeights: { 5: 60 }, hiddenRows: [7], frozen: { rows: 1, columns: 2 }, zoom: 1.5, merges: [{ r: 3, c: 1, rs: 2, cs: 2 }], borders: [{ r1: 0, c1: 0, r2: 1, c2: 1, type: "all", color: "#ff0000" }] });
+    const { lt, ...layout } = again.tabs[1].layout;
+    expect(layout).toEqual({ columnWidths: { 2: 220 }, rowHeights: { 5: 60 }, hiddenRows: [7], frozen: { rows: 1, columns: 2 }, zoom: 1.5, merges: [{ r: 3, c: 1, rs: 2, cs: 2 }], borders: [{ r1: 0, c1: 0, r2: 1, c2: 1, type: "all", color: "#ff0000" }] });
+    // Collaboration stamps: sizes and hidden rows per column/row id, the rest per key; zoom is personal and not stamped.
+    expect(Object.keys(lt ?? {}).sort()).toEqual(["borders", "frozen", "h:0000.5", "hr:0000.7", "merges", "w:c2"]);
     expect(again.tabs[0].layout).toEqual({});
 
     // Unfreezing removes the setting.

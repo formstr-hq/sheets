@@ -256,6 +256,57 @@ export function mergeAxis(states: readonly AxisState[]): AxisState {
   return { order, deleted: runsOfIdSet(deleted), origins };
 }
 
+/** Position of a row id in an order (-1 when absent), by binary search over the runs. */
+export function positionLookup(runs: readonly RowRun[]): (id: string) => number {
+  const byTag = new Map<string, [start: number, end: number, at: number][]>();
+  let at = 0;
+  for (const [tag, start, length] of runs) {
+    let list = byTag.get(tag);
+    if (!list) byTag.set(tag, (list = []));
+    list.push([start, start + length, at]);
+    at += length;
+  }
+  for (const list of byTag.values()) list.sort((x, y) => x[0] - y[0]);
+  return (id: string) => {
+    const dot = id.lastIndexOf(".");
+    if (dot < 0) return -1;
+    const list = byTag.get(id.slice(0, dot));
+    if (!list) return -1;
+    const n = Number(id.slice(dot + 1));
+    let lo = 0;
+    let hi = list.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (n < list[mid][0]) hi = mid - 1;
+      else if (n >= list[mid][1]) lo = mid + 1;
+      else return list[mid][2] + (n - list[mid][0]);
+    }
+    return -1;
+  };
+}
+
+/** Id of the row at each position, by binary search over the runs. */
+export function idLookup(runs: readonly RowRun[]): (index: number) => string | undefined {
+  const starts: number[] = [];
+  let at = 0;
+  for (const [, , length] of runs) {
+    starts.push(at);
+    at += length;
+  }
+  return (index: number) => {
+    if (index < 0 || index >= at) return undefined;
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= index) lo = mid;
+      else hi = mid - 1;
+    }
+    const [tag, start] = runs[lo];
+    return `${tag}.${start + (index - starts[lo])}`;
+  };
+}
+
 // ---- local edits ----------------------------------------------------------------------------------------------------
 
 /** Records an insert of `inserted` right after visible id `after` ("" = the top). */
