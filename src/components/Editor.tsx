@@ -41,8 +41,18 @@ import { collectReferencedPubkeys } from "../lib/workbook";
 import { exportActiveSheetCsv, exportSpreadsheet } from "../lib/xlsx";
 import { formatRelativeTime, shortNpub } from "../lib/utils";
 import type { LibraryEntry, SaveState, SheetDocument } from "../lib/types";
+import { canEditEntry } from "../lib/types";
+import { canWrite as rosterCanWrite, ROSTER_CHANGED_EVENT } from "../lib/sharing";
+import { UnlockScreen } from "./LoginModal";
 
 type RemoteUpdate = { doc: SheetDocument; event: Event };
+
+/** Development only: a trace of live-collaboration decisions, readable as window.__collabTrace. */
+function collabTrace(...items: unknown[]) {
+  if (!import.meta.env.DEV) return;
+  const log = ((window as unknown as { __collabTrace?: unknown[] }).__collabTrace ??= []);
+  log.push([new Date().toISOString().slice(11, 19), ...items]);
+}
 
 /** Do two documents hold the same sheets (ignoring when they were saved)? */
 function sameContent(a: SheetDocument, b: SheetDocument): boolean {
@@ -84,7 +94,9 @@ export function Editor() {
     () => library.parseShareLink(naddr, location.hash),
     [library.parseShareLink, location.hash, naddr],
   );
-  const entry = useMemo<LibraryEntry | null>(() => {
+  /** Multi-writer sheets: what the roster says about this person (learned when the sheet loads). */
+  const [rosterAccess, setRosterAccess] = useState<boolean | undefined>(undefined);
+  const baseEntry = useMemo<LibraryEntry | null>(() => {
     if (!existing) return parsedLink;
     if (!parsedLink) return existing;
     return {
@@ -104,7 +116,46 @@ export function Editor() {
       lastEventId: existing.lastEventId ?? parsedLink.lastEventId,
     };
   }, [existing, parsedLink]);
-  const entryKey = entry ? `${entry.coordinate}|${entry.viewKey}|${entry.editKey ?? ""}` : "";
+  const entryKey = baseEntry ? `${baseEntry.coordinate}|${baseEntry.viewKey}|${baseEntry.editKey ?? ""}` : "";
+  useEffect(() => setRosterAccess(undefined), [entryKey]);
+  // Writing needs a signer: an account that is still locked (the link opened without unlocking) reads until unlocked.
+  const hasSigner = !!auth.signer;
+  const entry = useMemo<LibraryEntry | null>(() => {
+    if (!baseEntry || rosterAccess === undefined) return baseEntry;
+    const role = baseEntry.role === "owner" ? "owner" : rosterAccess ? "editor" : "viewer";
+    return { ...baseEntry, access: "roster", canWrite: rosterAccess && hasSigner, role };
+  }, [baseEntry, rosterAccess, hasSigner]);
+  const [unlockOpen, setUnlockOpen] = useState(false);
+  const lockedWriter = rosterAccess === true && !hasSigner;
+  useEffect(() => {
+    if (hasSigner) setUnlockOpen(false);
+  }, [hasSigner]);
+  // Multi-writer sheets: who may write can change while the sheet is open (an editor added or removed, open mode).
+  useEffect(() => {
+    if (!baseEntry || rosterAccess === undefined) return;
+    const current = baseEntry;
+    const owner = current.coordinate.split(":")[1];
+    let stopped = false;
+    const recheck = () =>
+      void library
+        .rosterFor(current, true)
+        .then((roster) => {
+          if (!stopped) setRosterAccess(rosterCanWrite(owner, roster, auth.pubkey));
+        })
+        .catch(() => {});
+    const onChanged = (event: unknown) => {
+      if ((event as CustomEvent<{ coordinate?: string }>).detail?.coordinate === current.coordinate) recheck();
+    };
+    window.addEventListener(ROSTER_CHANGED_EVENT, onChanged);
+    const timer = window.setInterval(recheck, 60_000);
+    return () => {
+      stopped = true;
+      window.removeEventListener(ROSTER_CHANGED_EVENT, onChanged);
+      window.clearInterval(timer);
+    };
+    // Re-armed per sheet, once its access is known.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entryKey, rosterAccess === undefined, auth.pubkey]);
   const entryRef = useRef<LibraryEntry | null>(entry);
 
   const [sheetDocument, setSheetDocument] = useState<SheetDocument | null>(null);
@@ -158,7 +209,7 @@ export function Editor() {
   /** Goes up with every title edit, so a save can tell that the title changed while it was running. */
   const titleSeqRef = useRef(0);
 
-  const canEdit = !!entry?.editKey;
+  const canEdit = canEditEntry(entry);
 
   const updateSaveState = useCallback((next: SaveState) => {
     saveStateRef.current = next;
@@ -188,8 +239,8 @@ export function Editor() {
   const saveNow = useCallback(async () => {
     const currentEntry = entryRef.current;
     const currentDoc = documentRef.current;
-    if (!currentEntry?.editKey || !currentDoc) {
-      if (currentEntry && !currentEntry.editKey) updateSaveState("readonly");
+    if (!canEditEntry(currentEntry) || !currentDoc) {
+      if (currentEntry && !canEditEntry(currentEntry)) updateSaveState("readonly");
       return;
     }
     // Nothing was edited since the last save (or load): there is nothing to write, so no new version is published.
@@ -213,7 +264,7 @@ export function Editor() {
     updateSaveState("saving");
     // What the save is about to write; an edit made while it runs is not part of it.
     const store = storeRef.current;
-    const stamp = store?.changeCount;
+    const stamp = store?.localChangeCount;
     const titleStamp = titleSeqRef.current;
     let docToSave: SheetDocument = currentDoc;
     try {
@@ -223,7 +274,7 @@ export function Editor() {
       lastEventAtRef.current = event.created_at * 1000;
       lastEventIdRef.current = event.id;
       const editedMeanwhile =
-        (store && stamp !== undefined ? !store.markSaved(stamp) : false) || titleSeqRef.current !== titleStamp;
+        (store && stamp !== undefined ? !store.markSaved(stamp, true) : false) || titleSeqRef.current !== titleStamp;
       setLastSavedAt(Date.now());
       if (editedMeanwhile) {
         // Typing went on during the upload: those edits are still unsaved, so the next save is scheduled.
@@ -265,7 +316,7 @@ export function Editor() {
   saveNowRef.current = saveNow;
 
   const scheduleSave = useCallback(() => {
-    if (!entryRef.current?.editKey) return;
+    if (!canEditEntry(entryRef.current)) return;
     updateSaveState("unsaved");
     // With autosave off a change only marks the sheet unsaved; the user saves explicitly.
     if (!AUTOSAVE_ENABLED) return;
@@ -280,7 +331,7 @@ export function Editor() {
   /** The grid has (or no longer has) unsaved changes. */
   const handleGridDirty = useCallback(
     (isDirty: boolean) => {
-      if (!entryRef.current?.editKey || applyingRemoteRef.current) return;
+      if (!canEditEntry(entryRef.current) || applyingRemoteRef.current) return;
       if (isDirty) {
         markDirty();
         scheduleSave();
@@ -298,11 +349,26 @@ export function Editor() {
         storeRef.current = store;
       },
       onDirtyChange: handleGridDirty,
-      save: () => saveNowRef.current(),
+      save: () => {
+        // A structural change asks for a save before its effect has reported it: make sure it is written.
+        if (storeRef.current?.hasLocalChanges) {
+          dirtyRef.current = true;
+          setDirty(true);
+        }
+        return saveNowRef.current();
+      },
       saving: saveState === "saving",
+      reloadLatest: () => reloadLatestRef.current(),
+      onPeers: (count: number) => {
+        peersHereRef.current = count;
+      },
     }),
     [handleGridDirty, saveState],
   );
+
+  /** Live collaboration: how many other people are in the sheet now. While there are any, their saves hold nothing new. */
+  const peersHereRef = useRef(0);
+  const reloadLatestRef = useRef<() => void>(() => {});
 
   const applyRemote = useCallback(
     (remoteDoc: SheetDocument, event: Event) => {
@@ -328,7 +394,7 @@ export function Editor() {
       });
       dirtyRef.current = false;
       setDirty(false);
-      updateSaveState(currentEntry.editKey ? "saved" : "readonly");
+      updateSaveState(canEditEntry(currentEntry) ? "saved" : "readonly");
       setRemoteUpdate(null);
       const referenced = collectReferencedPubkeys(prepared);
       if (referenced.length > 0) void profiles.ensureProfiles(referenced);
@@ -375,12 +441,15 @@ export function Editor() {
         const pending = !!result.pending;
         dirtyRef.current = pending;
         setDirty(pending);
+        // A multi-writer sheet says who may write through its roster; an older sheet through its edit key.
+        const writer = result.canWrite ?? canEditEntry(currentEntry);
+        if (result.canWrite !== undefined) setRosterAccess(result.canWrite);
         updateSaveState(
           result.localOnly || pending
-            ? currentEntry.editKey
+            ? writer
               ? "offline"
               : "readonly"
-            : currentEntry.editKey
+            : writer
               ? "saved"
               : "readonly",
         );
@@ -388,12 +457,23 @@ export function Editor() {
         const referenced = collectReferencedPubkeys(doc);
         if (referenced.length > 0) void profiles.ensureProfiles(referenced);
         if (currentEntry.source === "link" && auth.pubkey) library.addLinkEntry(currentEntry);
-        if (AUTOSAVE_ENABLED && pending && currentEntry.editKey) {
+        if (AUTOSAVE_ENABLED && pending && writer) {
           window.setTimeout(() => void saveNowRef.current(), 1200);
         }
       })
       .catch((err) => {
         if (cancelled) return;
+        // A large sheet opens in its own view: on a multi-writer sheet, learn from the roster whether this person may write.
+        if (err instanceof SheetTooLargeToOpenError && !currentEntry.editKey) {
+          void library
+            .rosterFor(currentEntry)
+            .then((roster) => {
+              if (cancelled) return;
+              const owner = currentEntry.coordinate.split(":")[1];
+              if (roster || currentEntry.access === "roster") setRosterAccess(rosterCanWrite(owner, roster, auth.pubkey));
+            })
+            .catch(() => {});
+        }
         setTooLarge(err instanceof SheetTooLargeToOpenError ? err.size : null);
         setBigRoot(err instanceof SheetTooLargeToOpenError ? (err.root ?? null) : null);
         if (err instanceof SheetTooLargeToOpenError && err.root) setTitle(err.root.title);
@@ -424,6 +504,16 @@ export function Editor() {
     if (!currentEntry) return;
     return library.subscribeToEntry(currentEntry, (event) => {
       if (event.id === lastEventIdRef.current) return;
+      // In a live session everyone already has everyone's edits: a collaborator's save brings nothing new.
+      // (Rows, columns and tab changes reload through the session.)
+      collabTrace("root event", event.id, peersHereRef.current, dirtyRef.current);
+      if (peersHereRef.current > 0) {
+        if (!lastEventAtRef.current || event.created_at * 1000 > lastEventAtRef.current) {
+          lastEventAtRef.current = event.created_at * 1000;
+          lastEventIdRef.current = event.id;
+        }
+        return;
+      }
       if (saveInFlightRef.current || applyingRemoteRef.current) return;
       if (lastEventAtRef.current && event.created_at * 1000 <= lastEventAtRef.current) return;
       const targetEntry = entryRef.current;
@@ -451,7 +541,33 @@ export function Editor() {
           remoteCheckRef.current = false;
         });
     });
-  }, [applyRemote, buildCurrentWorkbook, entryKey, library.fetchRemoteDocument, library.subscribeToEntry]);
+  }, [applyRemote, buildCurrentWorkbook, entryKey, rosterAccess, library.fetchRemoteDocument, library.subscribeToEntry]);
+
+  /** A large sheet someone else changed the rows, columns or tabs of: open its newest saved version. */
+  const reloadBigRoot = useCallback(() => {
+    const target = entryRef.current;
+    if (!target) return;
+    library.loadDocument(target).catch((err) => {
+      if (err instanceof SheetTooLargeToOpenError && err.root) {
+        setBigRoot(err.root);
+        toast("Loaded the latest version.", "info");
+      }
+    });
+  }, [library.loadDocument, toast]);
+
+  reloadLatestRef.current = () => {
+    const target = entryRef.current;
+    if (!target) return;
+    collabTrace("reload asked");
+    void library
+      .fetchRemoteDocument(target)
+      .then((result) => {
+        collabTrace("reload fetched", result?.event.id, result?.doc.sheets.length, lastEventIdRef.current);
+        // Always applied: the save may already have been seen (and skipped as "nothing new") before this request.
+        if (result) applyRemote(result.doc, result.event);
+      })
+      .catch(() => {});
+  };
 
   useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
@@ -487,7 +603,7 @@ export function Editor() {
     return () => {
       const currentEntry = entryRef.current;
       const currentDoc = documentRef.current;
-      if (currentEntry?.editKey && dirtyRef.current && currentDoc) {
+      if (canEditEntry(currentEntry) && dirtyRef.current && currentDoc) {
         void buildCurrentWorkbook(currentDoc, Date.now()).then((built) => {
           if (AUTOSAVE_ENABLED) {
             void library.saveDocument(currentEntry, built).catch(() => {});
@@ -502,7 +618,7 @@ export function Editor() {
   }, [buildCurrentWorkbook, library.saveDocument]);
 
   const handleTitleChange = (value: string) => {
-    if (!entryRef.current?.editKey) return;
+    if (!canEditEntry(entryRef.current)) return;
     setTitle(value);
     if (!value.trim()) return;
     if (documentRef.current) {
@@ -776,7 +892,7 @@ export function Editor() {
                     void copyLink("view");
                   }}
                 />
-                {entry.editKey && (
+                {entry.editKey && entry.access !== "roster" && (
                   <MenuItem
                     icon={<KeyRound size={15} />}
                     label="Copy edit link"
@@ -821,6 +937,19 @@ export function Editor() {
         </div>
       </header>
 
+      {lockedWriter && (
+        <div className="banner banner-info editor-banner">
+          <KeyRound size={16} />
+          <span>Your account is locked. Unlock it to edit this sheet.</span>
+          <button type="button" className="btn btn-outline btn-sm" onClick={() => setUnlockOpen(true)}>
+            Unlock
+          </button>
+        </div>
+      )}
+      <Dialog open={unlockOpen} onClose={() => setUnlockOpen(false)} title="Unlock to edit" size="md">
+        <UnlockScreen />
+      </Dialog>
+
       {remoteUpdate && (
         <div className="banner banner-info editor-banner">
           <RefreshCw size={16} />
@@ -846,7 +975,7 @@ export function Editor() {
       )}
 
       {error && bigRoot && entry ? (
-        <BigSheetView entry={entry} root={bigRoot} onStatus={setBigStatus} />
+        <BigSheetView entry={entry} root={bigRoot} onStatus={setBigStatus} onReloadLatest={reloadBigRoot} />
       ) : error && tooLarge ? (
         <div className="editor-error editor-error-inline">
           <AlertTriangle size={24} />
