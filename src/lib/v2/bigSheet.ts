@@ -201,12 +201,15 @@ export class BigSheetStore {
         const value = (sheet as unknown as Record<string, unknown>)[key];
         if (value !== undefined) layout[key] = structuredClone(value);
       }
-      const rows = sheet.rowIds && rowCountOf(sheet.rowIds) === rowCount ? sheet.rowIds : legacyRows(0, rowCount);
+      // The real row ids are kept even when they are fewer than the rows shown (a deleted row, a minimum row count): rows
+      // past them are blank and get ids when saved. Replacing them by positions would give rows the wrong identity.
+      const rows = sheet.rowIds ? sliceRuns(sheet.rowIds, 0, rowCount) : legacyRows(0, rowCount);
+      const stored = rowCountOf(rows);
       const ref = { x: `mem-${index}`, k: "", n: 0, p: 0, c: 0, h: "" };
       memory.set(ref.x, writeChunk({ rows, cells: structuredClone(sheet.cells), layout, hasIds: true }, colIds));
       const { id, name, order, hidden, color, showGridLines, st } = sheet;
       tabs.push({ id, name, order, hidden, color, showGridLines, cols: colIds, ...(st ? { st } : {}) });
-      entries.push([{ id: `mem-${index}`, ref, rowStart: 0, rowCount, runs: rows }]);
+      entries.push([{ id: `mem-${index}`, ref, rowStart: 0, rowCount: stored, runs: rows }]);
     });
     const root: SheetRootV2 = {
       schema: ROOT_SCHEMA,
@@ -243,6 +246,26 @@ export class BigSheetStore {
           cells[`${Number(key.slice(0, at)) + start}:${key.slice(at + 1)}`] = cell;
         }
       }
+      let rowIds = concatRuns(...runs);
+      // Rows added past the stored ones (typing below the last row) get real ids now, with their origin, as a save of
+      // a chunked sheet gives them: ids made up later from positions would be the same for different people's rows.
+      const missing = tab.rows - rowCountOf(rowIds);
+      if (missing > 0 && tab.chunks.length > 0) {
+        const last = rowIds[rowIds.length - 1];
+        const after = last ? `${last[0]}.${last[1] + last[2] - 1}` : "";
+        const minted = mintRows(this.idTag, this.idCounter, missing);
+        const seq: TabSeq = structuredClone(tab.layout.seq ?? {});
+        (seq.rows ??= { o: {}, d: [] }).o[`${this.idTag}.${this.idCounter}`] = [after, this.clock.next()];
+        this.idCounter += missing;
+        tab.layout.seq = seq;
+        const lastChunk = tab.chunks.length - 1;
+        const body = await this.load(t, lastChunk);
+        body.rows = concatRuns(padRuns(body.rows ?? [], tab.chunks[lastChunk].rowCount), minted);
+        tab.chunks[lastChunk] = { ...tab.chunks[lastChunk], rowCount: tab.chunks[lastChunk].rowCount + missing, runs: body.rows };
+        const head = await this.load(t, 0);
+        head.seq = seq;
+        rowIds = concatRuns(rowIds, minted);
+      }
       const sheet: WorkbookSheet = {
         id: meta.id,
         name: meta.name,
@@ -250,7 +273,7 @@ export class BigSheetStore {
         rowCount: tab.rows,
         colCount: tab.cols,
         cells,
-        rowIds: concatRuns(...runs),
+        rowIds,
         colIds: [...tab.colIds],
       };
       if (meta.hidden) sheet.hidden = true;
@@ -765,6 +788,19 @@ export class BigSheetStore {
     this.emit();
   }
 
+  /** Makes sure at least `count` blank rows follow the stored ones (a merge keeps the larger tail). */
+  ensureBlankRows(tab: number, count: number): boolean {
+    const info = this.tabs[tab];
+    const last = info.chunks[info.chunks.length - 1];
+    const coverage = last ? last.rowStart + last.rowCount : 0;
+    if (info.rows >= coverage + count) return false;
+    info.rows = coverage + count;
+    this.metaDirty = true;
+    this.metaAt = ++this.changes;
+    this.emit();
+    return true;
+  }
+
   /** Index of the tab with this id, or -1. */
   tabIndexById(id: string): number {
     return this.tabRoots.findIndex((tab) => tab.id === id);
@@ -1259,6 +1295,8 @@ export class BigSheetStore {
         for (const run of gone) pushRun(deleted, run);
         rows.d = deleted;
       }
+      const next = edit.kind === "insert" ? edit.index : edit.index + edit.count;
+      pinOrigin(rows.o, rowIdAt(runs, next), next > 0 ? (rowIdAt(runs, next - 1) ?? "") : "");
     } else {
       const ids = padCols(info.colIds, info.cols);
       const cols = (seq.cols ??= { o: {}, d: [] });
@@ -1273,6 +1311,8 @@ export class BigSheetStore {
       } else {
         cols.d = [...cols.d, ...ids.slice(edit.index, edit.index + edit.count)];
       }
+      const next = edit.kind === "insert" ? edit.index : edit.index + edit.count;
+      pinOrigin(cols.o, ids[next], next > 0 ? (ids[next - 1] ?? "") : "");
     }
     return seq;
   }
@@ -1823,6 +1863,15 @@ export function theirsWins(mine: WorkbookCell, theirs: WorkbookCell): boolean {
 }
 
 /** Columns as the order CRDT sees them: each column id is a run `[id, 0, 1]`. */
+/**
+ * Records where the id after an edit was before it (with no stamp: as old as the sheet), unless it already has an
+ * origin. Without it, its origin would be read from the order (whatever precedes it), which differs between versions
+ * once one of them inserts or deletes in front of it, and the merge could then move it.
+ */
+function pinOrigin(origins: Record<string, [string, Stamp]>, id: string | undefined, before: string): void {
+  if (id && !(id in origins)) origins[id] = [before, ""];
+}
+
 export function colAxisOf(ids: readonly string[], seq: TabSeq | undefined): AxisState {
   const origins: Record<string, [string, Stamp]> = {};
   for (const [id, [origin, stamp]] of Object.entries(seq?.cols?.o ?? {})) origins[`${id}.0`] = [origin ? `${origin}.0` : "", stamp];

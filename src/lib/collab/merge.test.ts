@@ -190,6 +190,30 @@ for (const mode of [
       expect(await b.view()).toEqual(view);
     });
 
+    it("a row inserted after a row someone else deleted lands where that row was", async () => {
+      const { a, b } = await start(mode[1] as [boolean, boolean]);
+      await a.store.applyEdit(0, { kind: "delete", axis: "row", index: 3, count: 1 });
+      await b.store.applyEdit(0, { kind: "insert", axis: "row", index: 4, count: 1 });
+      await b.store.setCell(0, 4, 0, "after row 3");
+      await exchange(a, b);
+      const values = (await a.view())[0].rows.map((row) => row[0]).filter(Boolean);
+      expect(values.slice(0, 5)).toEqual(["row 0", "row 1", "row 2", "after row 3", "row 4"]);
+      expect(await b.view()).toEqual(await a.view());
+    });
+
+    it("a column inserted after a column someone else deleted lands where that column was", async () => {
+      const { a, b } = await start(mode[1] as [boolean, boolean]);
+      await a.store.setCell(0, 0, 3, "D");
+      await exchange(a, b);
+      await a.store.applyEdit(0, { kind: "delete", axis: "col", index: 2, count: 1 });
+      await b.store.applyEdit(0, { kind: "insert", axis: "col", index: 3, count: 1 });
+      await b.store.setCell(0, 0, 3, "after C");
+      await exchange(a, b);
+      const view = await a.view();
+      expect(view[0].rows[0].slice(0, 4)).toEqual(["row 0", "", "after C", "D"]);
+      expect(await b.view()).toEqual(view);
+    });
+
     it("formulas follow rows someone else inserted", async () => {
       const { a, b } = await start(mode[1] as [boolean, boolean]);
       await a.store.edit(0, 12, 0, 12, 0, () => ({ formula: "COUNTA(A1:A10)", value: 10 }));

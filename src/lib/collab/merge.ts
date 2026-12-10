@@ -119,6 +119,9 @@ async function mergeTab(store: BigSheetStore, index: number, tab: RootTab, chunk
     outcome.changed = true;
     outcome.structure.push(index);
   }
+  // Blank rows past the stored ones are not merged by id: the larger blank tail of the two sides is kept.
+  const theirBlank = Math.max(0, ((head.rowCount as number | undefined) ?? 0) - theirRuns.reduce((sum, run) => sum + run[2], 0));
+  if (store.ensureBlankRows(index, theirBlank)) outcome.changed = true;
 
   // Cells: only from chunks whose content I do not already hold.
   const rowAt = positionLookup(store.rowRuns(index));
