@@ -42,6 +42,7 @@ import { exportActiveSheetCsv, exportSpreadsheet } from "../lib/xlsx";
 import { formatRelativeTime, shortNpub } from "../lib/utils";
 import type { LibraryEntry, SaveState, SheetDocument } from "../lib/types";
 import { canWrite, isCollab } from "../lib/collab/sheetCollab";
+import { sheetPath } from "../lib/routes";
 import type { TheirVersion } from "../lib/collab/merge";
 
 type RemoteUpdate = { doc: SheetDocument; event: Event };
@@ -958,7 +959,7 @@ export function Editor() {
         )}
       </footer>
 
-      <ShareDialog open={shareOpen} onClose={() => setShareOpen(false)} entry={entry} />
+      <ShareDialog open={shareOpen} onClose={() => setShareOpen(false)} entry={entry} onEntryChanged={(next) => navigate(sheetPath(next), { replace: true })} />
       <Dialog
         open={deleteOpen}
         onClose={() => (deleting ? undefined : setDeleteOpen(false))}

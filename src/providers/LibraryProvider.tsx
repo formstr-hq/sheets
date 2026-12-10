@@ -78,7 +78,28 @@ import type {
 import type { FileSigner } from "@formstr/drive-sdk";
 import { useAuth, type ActiveSigner } from "./AuthProvider";
 import { publicOrigin } from "../lib/platform";
-import { accepted, buildVersionEvent, currentRoster, KIND_ROSTER, readVersion, type Roster, type SheetKeys, type Version } from "../lib/collab/versions";
+import { BigSheetStore } from "../lib/v2/bigSheet";
+import { mergeVersion } from "../lib/collab/merge";
+import { parseRootV2, assertOpenable } from "../lib/v2/root";
+import { normalizeWorkbook } from "../lib/workbook";
+import {
+  accepted,
+  buildRosterEvent,
+  buildVersionEvent,
+  currentRoster,
+  KIND_INVITE,
+  KIND_ROSTER,
+  newAuthorKey,
+  publicKeyOf,
+  readVersion,
+  unwrapInvitation,
+  wrapInvitation,
+  type Invitation,
+  type Roster,
+  type SheetKeys,
+  type Version,
+} from "../lib/collab/versions";
+import { entryFromInvitation, entryFromLinkKeys, linkKeys } from "../lib/collab/sharing";
 import { canWrite, fetchCollabState, isCollab, myAuthor, sheetKeysOf, storedWriterSecret, writerFor } from "../lib/collab/sheetCollab";
 import type { TheirVersion } from "../lib/collab/merge";
 
@@ -113,6 +134,12 @@ interface LibraryContextValue {
     role: "viewer" | "editor",
   ) => Promise<void>;
   revokeAccess: (entry: LibraryEntry, pubkey: string) => Promise<void>;
+  /** Turns a sheet from before collaboration into a collaborative one (new keys and address); returns the new entry. */
+  enableCollaboration: (entry: LibraryEntry) => Promise<LibraryEntry>;
+  /** Collaborative sheets: turns editing by link on (a new edit link) or off. */
+  setLinkEditing: (entry: LibraryEntry, on: boolean) => Promise<LibraryEntry>;
+  /** Collaborative sheets: moves the sheet to new keys (every link stops working; invited people keep access). */
+  resetLinks: (entry: LibraryEntry) => Promise<LibraryEntry>;
   subscribeToEntry: (entry: LibraryEntry, onEvent: (event: Event) => void) => () => void;
   /** Collaborative sheets: the other writers' versions (to merge into a sheet opened in large-sheet mode). */
   collabVersions: (entry: LibraryEntry, except?: string) => Promise<TheirVersion[]>;
@@ -292,6 +319,43 @@ async function loadMetaEntries(
   }
 
   return { entries: Array.from(entries.values()), deleted, timestamps };
+}
+
+/** Invitations already opened on this device, by gift-wrap id (opening one costs signer decryptions, often prompts). */
+function openedInvitations(pubkey: string): Record<string, { invitation: Invitation; sender: string; createdAt: number } | null> {
+  try {
+    return JSON.parse(localStorage.getItem(`formstr-sheets:invitations:${pubkey}`) ?? "{}");
+  } catch {
+    return {};
+  }
+}
+
+/** Collaborative sheets shared with the user: NIP-59 invitations (the newest per sheet and sender counts). */
+async function loadInvitationEntries(signer: ActiveSigner, pubkey: string, relays: string[]): Promise<LibraryEntry[]> {
+  const wraps = await fetchEvents(relays, { kinds: [1059], "#p": [pubkey], "#k": [String(KIND_INVITE)], limit: 500 }, 8000);
+  const opened = openedInvitations(pubkey);
+  let learned = false;
+  for (const wrap of wraps) {
+    if (wrap.id in opened) continue;
+    opened[wrap.id] = await unwrapInvitation(signer, wrap);
+    learned = true;
+  }
+  if (learned) {
+    try {
+      localStorage.setItem(`formstr-sheets:invitations:${pubkey}`, JSON.stringify(opened));
+    } catch {
+      // Storage full: they are opened again next time.
+    }
+  }
+  const latest = new Map<string, { invitation: Invitation; sender: string; createdAt: number }>();
+  for (const wrap of wraps) {
+    const item = opened[wrap.id];
+    if (!item) continue;
+    const key = `${item.sender}:${item.invitation.sheetId}`;
+    const known = latest.get(key);
+    if (!known || item.createdAt > known.createdAt) latest.set(key, item);
+  }
+  return [...latest.values()].flatMap((item) => entryFromInvitation(item.invitation, item.sender, item.createdAt) ?? []);
 }
 
 async function loadGrantEntries(
@@ -619,7 +683,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     try {
       const [metaResult, grantResult] = await Promise.allSettled([
         loadMetaEntries(signer, pubkey, relays),
-        loadGrantEntries(signer, pubkey, relays),
+        Promise.all([loadGrantEntries(signer, pubkey, relays), loadInvitationEntries(signer, pubkey, relays).catch(() => [])]).then(([grants, invites]) => [
+          ...invites,
+          ...grants.filter((grant) => !invites.some((invite) => invite.coordinate === grant.coordinate)),
+        ]),
       ]);
 
       if (metaResult.status === "fulfilled") {
@@ -874,6 +941,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       if (hash.startsWith(SHARE_HASH_PREFIX)) {
         const keys = decodeNKeys(hash.slice(SHARE_HASH_PREFIX.length));
         if (!isHexKey(keys.viewKey)) return null;
+        const collabEntry = entryFromLinkKeys(keys, { id: decoded.data.identifier, anchor: decoded.data.pubkey, relays: decoded.data.relays });
+        if (collabEntry) {
+          // Someone already in the library (the owner, an invited editor) keeps what they have.
+          if (existing?.collab && (existing.role === "owner" || existing.source === "grant")) return existing;
+          return { ...collabEntry, title: existing?.title ?? collabEntry.title, ownerPubkey: existing?.ownerPubkey ?? "", ownerName: existing?.ownerName };
+        }
         const editKey = keys.editKey && isHexKey(keys.editKey) ? keys.editKey : undefined;
         return {
           id: decoded.data.identifier,
@@ -905,6 +978,13 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const current = entriesRef.current;
       const existing = current.find((item) => item.coordinate === entry.coordinate);
       if (existing) {
+        // An edit link for a collaborative sheet the person could only view before.
+        if (existing.collab && entry.collab?.linkWriteKey && !existing.collab.linkWriteKey && existing.role !== "owner") {
+          const updated: LibraryEntry = { ...existing, collab: { ...existing.collab, linkWriteKey: entry.collab.linkWriteKey, mode: "link" } };
+          replaceEntries(current.map((item) => (item.coordinate === entry.coordinate ? updated : item)));
+          void persistEntry(updated).catch(() => {});
+          return;
+        }
         if (!existing.editKey && entry.editKey) {
           const updated: LibraryEntry = {
             ...existing,
@@ -1341,8 +1421,170 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     [persistEntry, pubkey, relays, replaceEntries, signer, storedFilesOf],
   );
 
+  // --- sharing a collaborative sheet (docs/collaboration.md) ---------------------------------------------------------
+
+  const ownerOnly = (entry: LibraryEntry) => {
+    if (!signer || !pubkey) throw new Error("Please sign in first.");
+    if (entry.role !== "owner" || !entry.editKey || !entry.collab) throw new Error("Only the owner can manage access.");
+    if (entry.draft) throw new Error("Save the sheet first, then share it.");
+    return { signer, pubkey, editKey: entry.editKey, collab: entry.collab };
+  };
+
+  /** The roster as last published, or the one a sheet has before it is first shared (only the owner writes). */
+  const rosterOf = useCallback(
+    async (entry: LibraryEntry): Promise<Roster> => {
+      const state = await fetchCollabState(mergeRelays(relays, entry.relayHints ?? []), entry, 5000);
+      return state.roster ?? { v: 1, epoch: entry.collab?.epoch ?? 1, mode: entry.collab?.mode ?? "invited", members: [] };
+    },
+    [relays],
+  );
+
+  const publishRoster = useCallback(
+    async (entry: LibraryEntry, roster: Roster) => {
+      const event = buildRosterEvent({ keys: sheetKeysOf(entry), roster, anchorSecret: entry.editKey as string });
+      await publishEvent(event, mergeRelays(relays, entry.relayHints ?? []));
+      rostersRef.current.set(entry.coordinate, roster);
+    },
+    [relays],
+  );
+
+  /** Seals the sheet's keys (or, `revoked`, the news that access ended) to one person, on the relays they read. */
+  const sendInvitation = useCallback(
+    async (entry: LibraryEntry, to: string, role: "editor" | "viewer", revoked = false) => {
+      if (!signer || !pubkey || !entry.collab) throw new Error("Please sign in first.");
+      const inbox = await fetchUserRelays(relays, to).catch(() => []);
+      const invitation: Invitation = {
+        sheetId: entry.id,
+        anchor: entry.editPubkey,
+        viewKeys: revoked ? {} : Object.fromEntries(Object.entries(entry.collab.viewKeys).map(([epoch, key]) => [Number(epoch), key])),
+        epoch: entry.collab.epoch,
+        role,
+        title: revoked ? "" : entry.title,
+        ownerPubkey: pubkey,
+        ownerName: entry.ownerName,
+        relays: entry.relayHints,
+        color: entry.color,
+        ...(revoked ? { revoked: true } : {}),
+      };
+      await publishEvent(await wrapInvitation(signer, to, invitation), mergeRelays(relays, entry.relayHints ?? [], inbox));
+    },
+    [pubkey, relays, signer],
+  );
+
+  const updateEntry = useCallback(
+    async (next: LibraryEntry) => {
+      replaceEntries(entriesRef.current.map((item) => (item.coordinate === next.coordinate ? next : item)));
+      await persistEntry(next);
+    },
+    [persistEntry, replaceEntries],
+  );
+
+  /**
+   * The owner's version with every other writer's last edits merged in, as a document (null when the sheet is too big
+   * to merge in memory; then the owner's version is kept as it is).
+   */
+  const mergedOwnerDocument = useCallback(
+    async (entry: LibraryEntry, own: Version, others: Version[]): Promise<SheetDocument | null> => {
+      try {
+        assertOpenable(own.root);
+      } catch {
+        return null;
+      }
+      const fetchBody = (ref: Parameters<typeof downloadTabBody>[0], servers: string[], type?: number) => downloadTabBody(ref, [...servers, ...serversRef.current], undefined, type);
+      const store = BigSheetStore.fromDocument(normalizeWorkbook(await parseRootV2(own.root, fetchBody), entry.title));
+      await store.open();
+      for (const version of others) await mergeVersion(store, theirVersion(version));
+      return store.toDocument();
+    },
+    [theirVersion],
+  );
+
+  /**
+   * A new epoch: a fresh view key, so whoever is removed (and every old link) can read nothing written from now on.
+   * Everyone's last edits are merged into the owner's version first, which is then stored under the new key; the
+   * roster moves to the new epoch; the people who stay get the new key; the removed are told their access ended.
+   */
+  const rotateKeys = useCallback(
+    async (entry: LibraryEntry, removed: string[]): Promise<LibraryEntry> => {
+      const { editKey, collab } = ownerOnly(entry);
+      const where = mergeRelays(relays, entry.relayHints ?? []);
+      const state = await fetchCollabState(where, entry);
+      const before = state.roster ?? { v: 1 as const, epoch: collab.epoch, mode: collab.mode ?? "invited", members: [] };
+      const epoch = Math.max(before.epoch, collab.epoch) + 1;
+      const viewKey = generateDocKeys().viewKey;
+      const linkWriteKey = before.mode === "link" ? newAuthorKey() : undefined;
+      const next: LibraryEntry = {
+        ...entry,
+        viewKey,
+        collab: { ...collab, epoch, viewKeys: { ...collab.viewKeys, [epoch]: viewKey }, mode: before.mode, linkWriteKey },
+        sharedWith: entry.sharedWith.filter((person) => !removed.includes(person.pubkey)),
+      };
+      const nextKeys = sheetKeysOf(next);
+      const own = state.versions.find((version) => version.author === entry.editPubkey);
+      if (own) {
+        const others = state.versions.filter((version) => version !== own);
+        const merged = others.length > 0 ? await mergedOwnerDocument(entry, own, others) : null;
+        const event = merged
+          ? await buildEvent(next.coordinate, { sheetId: entry.id, document: merged, viewKey, editKey, collab: { keys: nextKeys, epoch, secret: editKey } })
+          : buildVersionEvent({ keys: nextKeys, epoch, root: own.root, secret: editKey });
+        await publishEvent(event, where);
+        next.lastEventAt = event.created_at * 1000;
+        next.lastEventId = event.id;
+      }
+      const roster: Roster = {
+        ...before,
+        epoch,
+        members: before.members.filter((member) => !removed.includes(member.pubkey)),
+        ...(linkWriteKey ? { linkWriter: publicKeyOf(linkWriteKey) } : {}),
+      };
+      await publishRoster(next, roster);
+      await Promise.all([
+        ...roster.members.map((member) => sendInvitation(next, member.pubkey, member.role)),
+        ...removed.map((person) => sendInvitation(next, person, "viewer", true)),
+      ]);
+      await updateEntry(next);
+      return next;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [buildEvent, mergedOwnerDocument, publishRoster, relays, sendInvitation, updateEntry],
+  );
+
+  /** Invites someone (or changes their role): the roster lists them, and an invitation brings them the keys. */
+  const resetLinks = useCallback((entry: LibraryEntry) => rotateKeys(entry, []), [rotateKeys]);
+
+  const shareCollaborative = useCallback(
+    async (entry: LibraryEntry, collaborator: Collaborator, role: "viewer" | "editor") => {
+      ownerOnly(entry);
+      const roster = await rosterOf(entry);
+      await publishRoster(entry, { ...roster, members: [...roster.members.filter((m) => m.pubkey !== collaborator.pubkey), { pubkey: collaborator.pubkey, role }] });
+      await sendInvitation(entry, collaborator.pubkey, role);
+      await updateEntry({
+        ...entry,
+        sharedWith: [...entry.sharedWith.filter((person) => person.pubkey !== collaborator.pubkey), { ...collaborator, role, grantedAt: Date.now() }],
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [publishRoster, rosterOf, sendInvitation, updateEntry],
+  );
+
+  /** Turns editing by link on or off. Turning it on (or resetting it) makes a new edit link; old ones stop working. */
+  const setLinkEditing = useCallback(
+    async (entry: LibraryEntry, on: boolean) => {
+      const { collab } = ownerOnly(entry);
+      const roster = await rosterOf(entry);
+      const linkWriteKey = on ? newAuthorKey() : undefined;
+      await publishRoster(entry, { ...roster, mode: on ? "link" : "invited", ...(linkWriteKey ? { linkWriter: publicKeyOf(linkWriteKey) } : { linkWriter: undefined }) });
+      const next: LibraryEntry = { ...entry, collab: { ...collab, mode: on ? "link" : "invited", linkWriteKey } };
+      await updateEntry(next);
+      return next;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [publishRoster, rosterOf, updateEntry],
+  );
+
   const shareSheet = useCallback(
     async (entry: LibraryEntry, collaborator: Collaborator, role: "viewer" | "editor") => {
+      if (isCollab(entry)) return shareCollaborative(entry, collaborator, role);
       if (!signer || !pubkey) throw new Error("Please sign in first.");
       if (entry.role !== "owner") throw new Error("Only the owner can manage access.");
       const now = Date.now();
@@ -1397,11 +1639,16 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       replaceEntries(next);
       await persistEntry(updated);
     },
-    [persistEntry, pubkey, relays, replaceEntries, signer],
+    [persistEntry, pubkey, relays, replaceEntries, signer, shareCollaborative],
   );
 
   const revokeAccess = useCallback(
     async (entry: LibraryEntry, targetPubkey: string) => {
+      // Removing someone from a collaborative sheet moves it to a new key they do not get.
+      if (isCollab(entry)) {
+        await rotateKeys(entry, [targetPubkey]);
+        return;
+      }
       if (!signer || !pubkey) throw new Error("Please sign in first.");
       if (entry.role !== "owner") throw new Error("Only the owner can manage access.");
       const recipientRelays = await fetchUserRelays(relays, targetPubkey).catch(() => []);
@@ -1464,7 +1711,60 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       replaceEntries(next);
       await persistEntry(updated);
     },
-    [persistEntry, pubkey, relays, replaceEntries, signer],
+    [persistEntry, pubkey, relays, replaceEntries, signer, rotateKeys],
+  );
+
+  /**
+   * Turns a sheet from before collaboration (one shared edit key) into a collaborative one. It gets fresh keys and a
+   * new address, so whoever held the old shared edit key or an old link is cut off; its content moves over without
+   * re-uploading a chunk (each chunk has its own key; only the small root is new). The old sheet is deleted, and the
+   * people it was shared with are invited again with the same roles. Returns the new entry (the old one is gone).
+   */
+  const enableCollaboration = useCallback(
+    async (entry: LibraryEntry): Promise<LibraryEntry> => {
+      if (!signer || !pubkey) throw new Error("Please sign in first.");
+      if (entry.role !== "owner" || !entry.editKey) throw new Error("Only the owner can turn on collaboration.");
+      if (entry.collab) return entry;
+      const { doc } = await loadDocument(entry);
+      const keys = generateDocKeys();
+      const coordinate = coordinateFor(keys.editPubkey, entry.id);
+      reuseRef.current.set(coordinate, reuseFor(entry.coordinate));
+      let next: LibraryEntry = {
+        ...entry,
+        coordinate,
+        editPubkey: keys.editPubkey,
+        editKey: keys.editKey,
+        viewKey: keys.viewKey,
+        collab: { epoch: 1, viewKeys: { "1": keys.viewKey } },
+        sharedWith: [],
+        lastEventAt: undefined,
+        lastEventId: undefined,
+      };
+      replaceEntries([next, ...entriesRef.current.filter((item) => item.coordinate !== entry.coordinate)]);
+      await saveDocument(next, doc);
+      next = entriesRef.current.find((item) => item.coordinate === coordinate) ?? next;
+      await persistEntry(next);
+      // The people it was shared with: their old grant is withdrawn, and they are invited to the new sheet.
+      for (const person of entry.sharedWith) {
+        await revokeAccess(entry, person.pubkey).catch(() => undefined);
+      }
+      for (const person of entry.sharedWith) {
+        await shareCollaborative(next, person, person.role);
+        next = entriesRef.current.find((item) => item.coordinate === coordinate) ?? next;
+      }
+      // The old sheet goes: its event is deleted and its library entry tombstoned.
+      try {
+        await publishEvent(buildSheetDeletionEvent({ sheetId: entry.id, editKey: entry.editKey, eventId: entry.lastEventId }), relays);
+      } catch {
+        // Relays may keep old ciphertext; nobody can write it any more without the old key's holders.
+      }
+      await persistEntry(entry, true).catch(() => undefined);
+      removeDocCache(entry);
+      replaceEntries(entriesRef.current.filter((item) => item.coordinate !== entry.coordinate));
+      return next;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [loadDocument, persistEntry, pubkey, relays, replaceEntries, reuseFor, revokeAccess, saveDocument, shareCollaborative, signer],
   );
 
   const subscribeToEntry = useCallback(
@@ -1483,8 +1783,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         identifier: entry.id,
         relays: entry.relayHints?.slice(0, 3) ?? relays.slice(0, 3),
       });
-      const keys: Record<string, string> = { viewKey: entry.viewKey };
-      if (mode === "edit" && entry.editKey) keys.editKey = entry.editKey;
+      // A collaborative sheet's links never carry the anchor key (that is the owner's alone): see linkKeys.
+      const keys: Record<string, string> = isCollab(entry) ? linkKeys(entry, mode) : { viewKey: entry.viewKey };
+      if (!isCollab(entry) && mode === "edit" && entry.editKey) keys.editKey = entry.editKey;
       return `${publicOrigin()}/s/${naddr}${SHARE_HASH_PREFIX}${encodeNKeys(keys)}`;
     },
     [relays],
@@ -1512,6 +1813,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       deleteSheet,
       shareSheet,
       revokeAccess,
+      setLinkEditing,
+      resetLinks,
+      enableCollaboration,
       subscribeToEntry,
       collabVersions,
       readIncoming,
@@ -1543,6 +1847,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       deleteSheet,
       shareSheet,
       revokeAccess,
+      setLinkEditing,
+      resetLinks,
+      enableCollaboration,
       subscribeToEntry,
       collabVersions,
       readIncoming,
