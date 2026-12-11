@@ -11,9 +11,23 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:fuzz": "node tools/test-fuzz.mjs",
-    "parity": "node tools/parity-progress.mjs"
+    "parity": "node tools/parity-progress.mjs",
+    "cap:sync": "pnpm build && cap sync",
+    "android": "pnpm cap:sync && cap open android",
+    "android:apk": "pnpm cap:sync && cd android && ./gradlew assembleDebug",
+    "ios": "pnpm cap:sync && cap open ios",
+    "cap:assets": "pnpm dlx @capacitor/assets generate --android --ios --iconBackgroundColor '#0b0b0c' --iconBackgroundColorDark '#0b0b0c' --splashBackgroundColor '#f4f4f3' --splashBackgroundColorDark '#0b0b0c'"
   },
   "dependencies": {
+    "@capacitor/android": "^9.1.1",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/core": "^9.1.1",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/ios": "^9.1.1",
+    "@capacitor/keyboard": "^9.0.0",
+    "@capacitor/share": "^9.0.2",
+    "@capacitor/splash-screen": "^9.0.2",
+    "@capacitor/status-bar": "^9.0.2",
     "@formstr/drive-sdk": "^0.2.1",
     "@formstr/local-relay": "^0.6.5",
     "@formstr/signer": "0.2.2",
@@ -25,12 +39,14 @@
     "exceljs": "4.4.0",
     "fflate": "0.8.2",
     "lucide-react": "^1.66.0",
+    "nostr-signer-capacitor-plugin": "0.0.5",
     "nostr-tools": "^2.25.4",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "react-router-dom": "^7.18.5"
   },
   "devDependencies": {
+    "@capacitor/cli": "^9.1.1",
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.5",
     "@types/react-dom": "^19.2.3",
@@ -42,7 +58,10 @@
   "pnpm": {
     "onlyBuiltDependencies": [
       "esbuild"
-    ]
+    ],
+    "patchedDependencies": {
+      "nostr-signer-capacitor-plugin@0.0.5": "patches/nostr-signer-capacitor-plugin@0.0.5.patch"
+    }
   },
   "packageManager": "pnpm@10.15.0"
 }

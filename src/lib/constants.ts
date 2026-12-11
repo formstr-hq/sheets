@@ -1,6 +1,5 @@
 export const APP_NAME = "Formstr Sheets";
 export const APP_URL = "https://sheets.formstr.app";
-export const CLIENT_TAG = "formstr-sheets";
 
 export const KIND_SHEET = 33460;
 export const KIND_SHEET_GRANT = 33461;
@@ -57,7 +56,7 @@ export const ROW_HEIGHT = 30;
 export const HEADER_HEIGHT = 30;
 
 export const SHEET_COLORS = [
-  "#FF5A36",
+  "#E5484D",
   "#F59E0B",
   "#10B981",
   "#0EA5E9",
@@ -68,7 +67,7 @@ export const SHEET_COLORS = [
 ];
 
 export const CELL_COLORS = [
-  "#141719",
+  "#0B0B0C",
   "#4B5563",
   "#9CA3AF",
   "#FFFFFF",

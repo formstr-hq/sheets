@@ -41,6 +41,9 @@ import { collectReferencedPubkeys } from "../lib/workbook";
 import { exportActiveSheetCsv, exportSpreadsheet } from "../lib/xlsx";
 import { formatRelativeTime, shortNpub } from "../lib/utils";
 import type { LibraryEntry, SaveState, SheetDocument } from "../lib/types";
+import { canWrite, isCollab } from "../lib/collab/sheetCollab";
+import { sheetPath } from "../lib/routes";
+import type { TheirVersion } from "../lib/collab/merge";
 
 type RemoteUpdate = { doc: SheetDocument; event: Event };
 
@@ -57,6 +60,8 @@ function saveLabel(state: SaveState, lastSavedAt?: number): string {
   switch (state) {
     case "saving":
       return "Saving…";
+    case "draft":
+      return "Not saved yet";
     case "unsaved":
       return AUTOSAVE_ENABLED ? "Unsaved changes" : "Unsaved changes - press Ctrl+S to save";
     case "offline":
@@ -104,7 +109,7 @@ export function Editor() {
       lastEventId: existing.lastEventId ?? parsedLink.lastEventId,
     };
   }, [existing, parsedLink]);
-  const entryKey = entry ? `${entry.coordinate}|${entry.viewKey}|${entry.editKey ?? ""}` : "";
+  const entryKey = entry ? `${entry.coordinate}|${entry.viewKey}|${entry.editKey ?? ""}|${entry.role}|${entry.collab?.linkWriteKey ?? ""}` : "";
   const entryRef = useRef<LibraryEntry | null>(entry);
 
   const [sheetDocument, setSheetDocument] = useState<SheetDocument | null>(null);
@@ -158,7 +163,9 @@ export function Editor() {
   /** Goes up with every title edit, so a save can tell that the title changed while it was running. */
   const titleSeqRef = useRef(0);
 
-  const canEdit = !!entry?.editKey;
+  const canEdit = !!entry && canWrite(entry);
+  /** Collaborative sheets: other writers' versions for the grid to merge (docs/collaboration.md). */
+  const [incoming, setIncoming] = useState<TheirVersion[]>([]);
 
   const updateSaveState = useCallback((next: SaveState) => {
     saveStateRef.current = next;
@@ -174,7 +181,8 @@ export function Editor() {
     const store = storeRef.current;
     if (!store) return { ...currentDoc, updatedAt };
     const built = await store.toDocument();
-    return { ...built, title: currentDoc.title, createdAt: currentDoc.createdAt, updatedAt };
+    // The store holds the title: a merge may have changed it (newest stamp wins).
+    return { ...built, title: built.title || currentDoc.title, createdAt: currentDoc.createdAt, updatedAt };
   }, []);
 
   const markDirty = useCallback(() => {
@@ -188,13 +196,13 @@ export function Editor() {
   const saveNow = useCallback(async () => {
     const currentEntry = entryRef.current;
     const currentDoc = documentRef.current;
-    if (!currentEntry?.editKey || !currentDoc) {
-      if (currentEntry && !currentEntry.editKey) updateSaveState("readonly");
+    if (!currentEntry || !canWrite(currentEntry) || !currentDoc) {
+      if (currentEntry && !canWrite(currentEntry)) updateSaveState("readonly");
       return;
     }
     // Nothing was edited since the last save (or load): there is nothing to write, so no new version is published.
     // A failed save ("offline") still has its edits waiting, and is retried.
-    if (!dirtyRef.current && saveStateRef.current !== "offline") {
+    if (!dirtyRef.current && saveStateRef.current !== "offline" && saveStateRef.current !== "draft") {
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -250,7 +258,7 @@ export function Editor() {
         setStorageOpen(true);
       }
       toast(
-        err instanceof Error ? err.message : "Saved on this device. We'll retry when relays respond.",
+        err instanceof Error ? err.message : "Saved on this device. We'll try again when your storage servers and relays respond.",
         "error",
       );
     } finally {
@@ -265,7 +273,7 @@ export function Editor() {
   saveNowRef.current = saveNow;
 
   const scheduleSave = useCallback(() => {
-    if (!entryRef.current?.editKey) return;
+    if (!entryRef.current || !canWrite(entryRef.current)) return;
     updateSaveState("unsaved");
     // With autosave off a change only marks the sheet unsaved; the user saves explicitly.
     if (!AUTOSAVE_ENABLED) return;
@@ -280,7 +288,7 @@ export function Editor() {
   /** The grid has (or no longer has) unsaved changes. */
   const handleGridDirty = useCallback(
     (isDirty: boolean) => {
-      if (!entryRef.current?.editKey || applyingRemoteRef.current) return;
+      if (!entryRef.current || !canWrite(entryRef.current) || applyingRemoteRef.current) return;
       if (isDirty) {
         markDirty();
         scheduleSave();
@@ -300,6 +308,15 @@ export function Editor() {
       onDirtyChange: handleGridDirty,
       save: () => saveNowRef.current(),
       saving: saveState === "saving",
+      unsaved: saveState === "draft",
+      // A merge may bring a newer title.
+      onMerged: () => {
+        const merged = storeRef.current?.root.title;
+        if (merged && documentRef.current && merged !== documentRef.current.title) {
+          documentRef.current = { ...documentRef.current, title: merged };
+          setTitle(merged);
+        }
+      },
     }),
     [handleGridDirty, saveState],
   );
@@ -328,7 +345,7 @@ export function Editor() {
       });
       dirtyRef.current = false;
       setDirty(false);
-      updateSaveState(currentEntry.editKey ? "saved" : "readonly");
+      updateSaveState(canWrite(currentEntry) ? "saved" : "readonly");
       setRemoteUpdate(null);
       const referenced = collectReferencedPubkeys(prepared);
       if (referenced.length > 0) void profiles.ensureProfiles(referenced);
@@ -351,6 +368,7 @@ export function Editor() {
     setSheetDocument(null);
     documentRef.current = null;
     setTitle("");
+    setIncoming([]);
     storeRef.current = null;
     updateSaveState("idle");
     if (saveTimerRef.current) {
@@ -367,6 +385,7 @@ export function Editor() {
         setSheetDocument(doc);
         documentRef.current = doc;
         setTitle(doc.title);
+        setIncoming(result.versions ?? []);
         lastEventAtRef.current = result.event
           ? result.event.created_at * 1000
           : currentEntry.lastEventAt;
@@ -376,19 +395,21 @@ export function Editor() {
         dirtyRef.current = pending;
         setDirty(pending);
         updateSaveState(
-          result.localOnly || pending
-            ? currentEntry.editKey
-              ? "offline"
-              : "readonly"
-            : currentEntry.editKey
-              ? "saved"
-              : "readonly",
+          currentEntry.draft
+            ? "draft"
+            : result.localOnly || pending
+              ? canWrite(currentEntry)
+                ? "offline"
+                : "readonly"
+              : canWrite(currentEntry)
+                ? "saved"
+                : "readonly",
         );
         setLoading(false);
         const referenced = collectReferencedPubkeys(doc);
         if (referenced.length > 0) void profiles.ensureProfiles(referenced);
         if (currentEntry.source === "link" && auth.pubkey) library.addLinkEntry(currentEntry);
-        if (AUTOSAVE_ENABLED && pending && currentEntry.editKey) {
+        if (AUTOSAVE_ENABLED && pending && canWrite(currentEntry)) {
           window.setTimeout(() => void saveNowRef.current(), 1200);
         }
       })
@@ -397,6 +418,10 @@ export function Editor() {
         setTooLarge(err instanceof SheetTooLargeToOpenError ? err.size : null);
         setBigRoot(err instanceof SheetTooLargeToOpenError ? (err.root ?? null) : null);
         if (err instanceof SheetTooLargeToOpenError && err.root) setTitle(err.root.title);
+        // A collaborative sheet opened in large-sheet mode merges the other writers' versions there.
+        if (err instanceof SheetTooLargeToOpenError && isCollab(currentEntry)) {
+          void library.collabVersions(currentEntry).then((versions) => !cancelled && setIncoming(versions)).catch(() => {});
+        }
         setError(err instanceof Error ? err.message : "Couldn't open this spreadsheet.");
         setLoading(false);
       });
@@ -423,6 +448,12 @@ export function Editor() {
     const currentEntry = entryRef.current;
     if (!currentEntry) return;
     return library.subscribeToEntry(currentEntry, (event) => {
+      // Collaborative sheets merge what arrives; nobody is asked to choose between versions.
+      if (isCollab(currentEntry)) {
+        const version = library.readIncoming(entryRef.current ?? currentEntry, event);
+        if (version) setIncoming((list) => (list.some((v) => v.eventId === version.eventId) ? list : [...list, version]));
+        return;
+      }
       if (event.id === lastEventIdRef.current) return;
       if (saveInFlightRef.current || applyingRemoteRef.current) return;
       if (lastEventAtRef.current && event.created_at * 1000 <= lastEventAtRef.current) return;
@@ -487,7 +518,7 @@ export function Editor() {
     return () => {
       const currentEntry = entryRef.current;
       const currentDoc = documentRef.current;
-      if (currentEntry?.editKey && dirtyRef.current && currentDoc) {
+      if (currentEntry && canWrite(currentEntry) && dirtyRef.current && currentDoc) {
         void buildCurrentWorkbook(currentDoc, Date.now()).then((built) => {
           if (AUTOSAVE_ENABLED) {
             void library.saveDocument(currentEntry, built).catch(() => {});
@@ -502,9 +533,10 @@ export function Editor() {
   }, [buildCurrentWorkbook, library.saveDocument]);
 
   const handleTitleChange = (value: string) => {
-    if (!entryRef.current?.editKey) return;
+    if (!entryRef.current || !canWrite(entryRef.current)) return;
     setTitle(value);
     if (!value.trim()) return;
+    storeRef.current?.setTitle(value);
     if (documentRef.current) {
       if (documentRef.current.title === value) return; // the same title again is no edit
       documentRef.current = { ...documentRef.current, title: value };
@@ -539,7 +571,7 @@ export function Editor() {
     const currentDoc = documentRef.current;
     if (!currentDoc) return;
     try {
-      exportActiveSheetCsv(await buildCurrentWorkbook(currentDoc, Date.now()));
+      await exportActiveSheetCsv(await buildCurrentWorkbook(currentDoc, Date.now()));
       toast("Current sheet exported.", "success");
     } catch (err) {
       toast(err instanceof Error ? err.message : "Couldn't export this sheet.", "error");
@@ -624,6 +656,7 @@ export function Editor() {
 
   const statusIcon: Record<SaveState, ReactNode> = {
     idle: <Loader2 size={14} className="spin" />,
+    draft: <CloudUpload size={14} />,
     unsaved: <CloudUpload size={14} />,
     saving: <Loader2 size={14} className="spin" />,
     saved: <CheckCircle2 size={14} />,
@@ -726,7 +759,15 @@ export function Editor() {
             </div>
           )}
 
-          <button type="button" className="btn btn-outline" onClick={() => setShareOpen(true)}>
+          <button
+            type="button"
+            className="btn btn-outline"
+            onClick={() => {
+              // A grant points at the published sheet, so a sheet that was never saved is saved first.
+              if (saveStateRef.current === "draft") void saveNow().then(() => saveStateRef.current === "saved" && setShareOpen(true));
+              else setShareOpen(true);
+            }}
+          >
             <Share2 size={15} /> Share
           </button>
 
@@ -776,7 +817,7 @@ export function Editor() {
                     void copyLink("view");
                   }}
                 />
-                {entry.editKey && (
+                {(entry.collab ? entry.collab.mode === "link" && !!entry.collab.linkWriteKey : !!entry.editKey) && (
                   <MenuItem
                     icon={<KeyRound size={15} />}
                     label="Copy edit link"
@@ -846,7 +887,7 @@ export function Editor() {
       )}
 
       {error && bigRoot && entry ? (
-        <BigSheetView entry={entry} root={bigRoot} onStatus={setBigStatus} />
+        <BigSheetView entry={entry} root={bigRoot} onStatus={setBigStatus} incoming={incoming} />
       ) : error && tooLarge ? (
         <div className="editor-error editor-error-inline">
           <AlertTriangle size={24} />
@@ -895,7 +936,7 @@ export function Editor() {
           <p>Decrypting your sheet…</p>
         </div>
       ) : (
-        <BigSheetView entry={entry} document={sheetDocument} host={gridHost} />
+        <BigSheetView entry={entry} document={sheetDocument} host={gridHost} incoming={incoming} />
       )}
 
       <footer className="editor-statusbar">
@@ -918,15 +959,17 @@ export function Editor() {
         )}
       </footer>
 
-      <ShareDialog open={shareOpen} onClose={() => setShareOpen(false)} entry={entry} />
+      <ShareDialog open={shareOpen} onClose={() => setShareOpen(false)} entry={entry} onEntryChanged={(next) => navigate(sheetPath(next), { replace: true })} />
       <Dialog
         open={deleteOpen}
         onClose={() => (deleting ? undefined : setDeleteOpen(false))}
         title={entry.role === "owner" ? "Delete this spreadsheet?" : "Remove from your sheets?"}
         subtitle={
-          entry.role === "owner"
-            ? "A deletion request is published to relays. People who already opened the sheet may still hold copies."
-            : "This removes it from your library. The owner's access grants are unchanged."
+          entry.draft
+            ? "It was never saved, so it only exists on this device."
+            : entry.role === "owner"
+              ? "It is removed from your storage servers and relays. Anyone you shared it with may still have a copy."
+              : "This removes it from your library. The owner's access grants are unchanged."
         }
         size="sm"
         footer={

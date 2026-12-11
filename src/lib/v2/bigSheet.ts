@@ -9,16 +9,20 @@
 // are not recalculated: an edit stores the typed value.
 import { WORKBOOK_SCHEMA, type WorkbookCell, type WorkbookConditionalRule, type WorkbookDocument, type WorkbookSheet } from "../workbook";
 import { encryptFrame, uploadStaged, type BlossomEnv, type StagedBlob, type UploadOptions } from "./blossom";
-import { concatRuns, deleteRuns, insertRuns, legacyRows, mintRows, newDeviceTag, padCols, padRuns, rowCountOf, type RowRun } from "../workbook/ids";
+import { concatRuns, deleteRuns, insertRuns, legacyRows, mintRows, newDeviceTag, padCols, padRuns, rowCountOf, rowIdAt, sliceRuns, type RowRun } from "../workbook/ids";
 import { readChunk, writeChunk, type ChunkBody as StoredChunkBody } from "./chunks";
 import { frame } from "./codec";
 import { downloadTabBody } from "./blossom";
 import { editLayout, type StructEdit } from "./layoutEdit";
 import type { ColumnFilter } from "./bigFilter";
 import { ArrayAxis, RunAxis, dropSheetRefs, formulaFromIds, formulaToIds, hasIdRefs, tombstonesFor, type RefContext, type Tombstones } from "./idRefs";
-import { FRAME_TYPE_TAB_INDEX, ROOT_SCHEMA, ROOT_VERSION, resolveChunks, type ChunkEntry, type RootTab, type SheetRootV2 } from "./root";
+import { FRAME_TYPE_TAB_INDEX, ROOT_SCHEMA, ROOT_VERSION, resolveChunks, type ChunkEntry, type RootStamps, type RootTab, type SheetRootV2 } from "./root";
 import { randomId } from "../utils";
 import { BlobJanitor, type BlobHold } from "./cleanup";
+import { HybridClock, type Stamp } from "../collab/hlc";
+import { idSetOf, pushRun, splitBySet, withImplicitOrigins, type AxisState } from "../collab/order";
+import { colAxisOf, isTombstone, pinOrigin, stamped, theirsWins, withoutStamp } from "../collab/rules";
+import type { TabSeq } from "../workbook/types";
 
 /** A decoded chunk: cells are positional ("<row - chunk start>:<column index>"), rows are its row ids. */
 interface ChunkBody {
@@ -85,9 +89,15 @@ export interface TabLayout {
   /** Pictures floating over the cells, each anchored to a cell. */
   images?: { id: string; src: string; row: number; col: number; dx: number; dy: number; width: number; height: number }[];
   borders?: { r1: number; c1: number; r2: number; c2: number; type: "all" | "outside" | "inside" | "top" | "bottom" | "left" | "right" | "none"; color?: string; style?: string }[];
+  /** Collaboration: origins of inserted rows/columns and the ids deleted (collab/order.ts). */
+  seq?: TabSeq;
+  /** Collaboration: when each layout key (or each column width / row height / hidden flag) last changed. */
+  lt?: Record<string, Stamp>;
 }
 
-const LAYOUT_KEYS = ["columnWidths", "rowHeights", "hiddenRows", "hiddenColumns", "frozen", "zoom", "conditionalFormats", "filter", "merges", "borders", "images", "tombs"] as const;
+const LAYOUT_KEYS = ["columnWidths", "rowHeights", "hiddenRows", "hiddenColumns", "frozen", "zoom", "conditionalFormats", "filter", "merges", "borders", "images", "tombs", "seq", "lt"] as const;
+/** Layout keys whose changes are stamped per column/row instead of as a whole (see stampLayout). */
+const PER_ENTRY_LAYOUT = { columnWidths: "w", rowHeights: "h", hiddenRows: "hr", hiddenColumns: "hc" } as const;
 
 export interface BigTab {
   layout: TabLayout;
@@ -129,6 +139,17 @@ export class BigSheetStore {
   /** Ids for rows and columns this device adds. */
   private readonly idTag = newDeviceTag();
   private idCounter = 0;
+  /** Stamps every edit made here (docs/collaboration.md, "Stamps"). Ends its stamps with this device's id tag. */
+  readonly clock = new HybridClock(this.idTag);
+  /** When the title changed and which tabs were deleted; saved in the root. */
+  rootStamps: RootStamps = {};
+  /** Other writers' versions merged into this store: author pubkey -> event id; saved in the root. */
+  seen: Record<string, string> = {};
+  /**
+   * Told about every change made HERE (not about what merges bring in), by id, so live collaboration can send it:
+   * cells (row and column ids), a tab's row/column order, a tab's layout, or tabs/title (`meta`).
+   */
+  onLocalChange?: (change: LocalChange) => void;
   /** Bumped by every insert or delete of rows or columns; tells loaded chunks whose formulas still use the old positions. */
   private epoch = 0;
   private bodyEpoch = new Map<string, number>();
@@ -142,6 +163,11 @@ export class BigSheetStore {
   constructor(root: SheetRootV2, servers: string[], env: BlossomEnv = {}) {
     this.root = root;
     this.byId = root.refs === "id";
+    this.rootStamps = structuredClone(root.stamps ?? {});
+    this.seen = { ...(root.seen ?? {}) };
+    this.clock.observe(root.stamps?.title);
+    for (const stamp of Object.values(root.stamps?.deletedTabs ?? {})) this.clock.observe(stamp);
+    for (const tab of root.tabs) for (const stamp of Object.values(tab.st ?? {})) this.clock.observe(stamp);
     this.servers = [...root.servers, ...servers];
     this.env = env;
   }
@@ -174,12 +200,15 @@ export class BigSheetStore {
         const value = (sheet as unknown as Record<string, unknown>)[key];
         if (value !== undefined) layout[key] = structuredClone(value);
       }
-      const rows = sheet.rowIds && rowCountOf(sheet.rowIds) === rowCount ? sheet.rowIds : legacyRows(0, rowCount);
+      // The real row ids are kept even when they are fewer than the rows shown (a deleted row, a minimum row count): rows
+      // past them are blank and get ids when saved. Replacing them by positions would give rows the wrong identity.
+      const rows = sheet.rowIds ? sliceRuns(sheet.rowIds, 0, rowCount) : legacyRows(0, rowCount);
+      const stored = rowCountOf(rows);
       const ref = { x: `mem-${index}`, k: "", n: 0, p: 0, c: 0, h: "" };
       memory.set(ref.x, writeChunk({ rows, cells: structuredClone(sheet.cells), layout, hasIds: true }, colIds));
-      const { id, name, order, hidden, color, showGridLines } = sheet;
-      tabs.push({ id, name, order, hidden, color, showGridLines, cols: colIds });
-      entries.push([{ id: `mem-${index}`, ref, rowStart: 0, rowCount }]);
+      const { id, name, order, hidden, color, showGridLines, st } = sheet;
+      tabs.push({ id, name, order, hidden, color, showGridLines, cols: colIds, ...(st ? { st } : {}) });
+      entries.push([{ id: `mem-${index}`, ref, rowStart: 0, rowCount: stored, runs: rows }]);
     });
     const root: SheetRootV2 = {
       schema: ROOT_SCHEMA,
@@ -191,6 +220,8 @@ export class BigSheetStore {
       epoch: 0,
       servers: [],
       tabs: tabs.map((tab, index) => ({ ...tab, chunks: entries[index] })),
+      ...(document.collab?.stamps ? { stamps: structuredClone(document.collab.stamps) } : {}),
+      ...(document.collab?.seen ? { seen: { ...document.collab.seen } } : {}),
     };
     const store = new BigSheetStore(root, []);
     store.memory = memory;
@@ -214,6 +245,26 @@ export class BigSheetStore {
           cells[`${Number(key.slice(0, at)) + start}:${key.slice(at + 1)}`] = cell;
         }
       }
+      let rowIds = concatRuns(...runs);
+      // Rows added past the stored ones (typing below the last row) get real ids now, with their origin, as a save of
+      // a chunked sheet gives them: ids made up later from positions would be the same for different people's rows.
+      const missing = tab.rows - rowCountOf(rowIds);
+      if (missing > 0 && tab.chunks.length > 0) {
+        const last = rowIds[rowIds.length - 1];
+        const after = last ? `${last[0]}.${last[1] + last[2] - 1}` : "";
+        const minted = mintRows(this.idTag, this.idCounter, missing);
+        const seq: TabSeq = structuredClone(tab.layout.seq ?? {});
+        (seq.rows ??= { o: {}, d: [] }).o[`${this.idTag}.${this.idCounter}`] = [after, this.clock.next()];
+        this.idCounter += missing;
+        tab.layout.seq = seq;
+        const lastChunk = tab.chunks.length - 1;
+        const body = await this.load(t, lastChunk);
+        body.rows = concatRuns(padRuns(body.rows ?? [], tab.chunks[lastChunk].rowCount), minted);
+        tab.chunks[lastChunk] = { ...tab.chunks[lastChunk], rowCount: tab.chunks[lastChunk].rowCount + missing, runs: body.rows };
+        const head = await this.load(t, 0);
+        head.seq = seq;
+        rowIds = concatRuns(rowIds, minted);
+      }
       const sheet: WorkbookSheet = {
         id: meta.id,
         name: meta.name,
@@ -221,17 +272,22 @@ export class BigSheetStore {
         rowCount: tab.rows,
         colCount: tab.cols,
         cells,
-        rowIds: concatRuns(...runs),
+        rowIds,
         colIds: [...tab.colIds],
       };
       if (meta.hidden) sheet.hidden = true;
       if (meta.color) sheet.color = meta.color;
+      if (meta.st) sheet.st = { ...meta.st };
       if (meta.showGridLines !== undefined) sheet.showGridLines = meta.showGridLines;
       for (const key of LAYOUT_KEYS) if (tab.layout[key] !== undefined) (sheet as unknown as Record<string, unknown>)[key] = structuredClone(tab.layout[key]);
       // A document always holds A1 formulas and has no use for the record of deleted rows (see parseRootV2).
       delete (sheet as { tombs?: unknown }).tombs;
       sheets.push(sheet);
     }
+    const collab = {
+      ...(Object.keys(this.rootStamps).length > 0 ? { stamps: structuredClone(this.rootStamps) } : {}),
+      ...(Object.keys(this.seen).length > 0 ? { seen: { ...this.seen } } : {}),
+    };
     return {
       schema: WORKBOOK_SCHEMA,
       version: 1,
@@ -240,6 +296,7 @@ export class BigSheetStore {
       createdAt: this.root.createdAt,
       updatedAt: Date.now(),
       sheets,
+      ...(Object.keys(collab).length > 0 ? { collab } : {}),
     };
   }
 
@@ -485,6 +542,7 @@ export class BigSheetStore {
         const colIds = this.tabs[tab].colIds.length > 0 ? this.tabs[tab].colIds : this.tabRoots[tab].cols;
         const read = readChunk(stored, entry.rowStart, entry.rowCount, colIds);
         const body: ChunkBody = { ...read.layout, rows: read.rows, cells: this.refsById && !this.opening ? this.fromStoredCells(tab, read.cells) : read.cells };
+        this.observeStamps(body);
         this.cache.set(key, body);
         this.bodyEpoch.set(key, this.epoch);
         this.loading.delete(key);
@@ -506,6 +564,358 @@ export class BigSheetStore {
     return pending;
   }
 
+  /** Moves this store's clock past every stamp in a chunk, so an edit made after seeing it wins over it. */
+  private observeStamps(body: ChunkBody): void {
+    let latest: Stamp = "";
+    for (const cell of Object.values(body.cells ?? {})) if (cell.t && cell.t > latest) latest = cell.t;
+    for (const stamp of Object.values((body.lt as Record<string, Stamp> | undefined) ?? {})) if (stamp > latest) latest = stamp;
+    const seq = body.seq as TabSeq | undefined;
+    for (const [, stamp] of Object.values(seq?.rows?.o ?? {})) if (stamp > latest) latest = stamp;
+    for (const [, stamp] of Object.values(seq?.cols?.o ?? {})) if (stamp > latest) latest = stamp;
+    this.clock.observe(latest);
+  }
+
+  // --- collaboration: taking in other writers' changes (docs/collaboration.md, "Merging") -------------
+
+  /** A tab's rows as the order CRDT sees them: visible ids, deleted ids, insert origins. */
+  rowAxis(tab: number): AxisState {
+    const seq = this.tabs[tab].layout.seq;
+    return withImplicitOrigins({ order: this.runsOf(tab), deleted: (seq?.rows?.d ?? []).map((run) => [...run] as RowRun), origins: { ...(seq?.rows?.o ?? {}) } });
+  }
+
+  /** A tab's columns as the order CRDT sees them (each column id is its own run `[id, 0, 1]`). */
+  colAxis(tab: number): AxisState {
+    const info = this.tabs[tab];
+    return colAxisOf(padCols(info.colIds, info.cols), info.layout.seq);
+  }
+
+  /** Every loaded chunk's formulas as id text (before an order change) or back to A1 text (after it). */
+  private convertLoadedFormulas(to: "ids" | "a1"): void {
+    const contexts = new Map<number, RefContext>();
+    for (const [key, body] of this.cache) {
+      const tab = Number(key.slice(0, key.indexOf(":")));
+      if (tab >= this.tabs.length) continue;
+      for (const [cellKey, cell] of Object.entries(body.cells ?? {})) {
+        if (!cell.formula) continue;
+        let ctx = contexts.get(tab);
+        if (!ctx) contexts.set(tab, (ctx = this.refContext(tab)));
+        const formula = to === "ids" ? formulaToIds(cell.formula, ctx) : hasIdRefs(cell.formula) ? formulaFromIds(cell.formula, ctx) : cell.formula;
+        if (formula !== cell.formula) (body.cells as Record<string, WorkbookCell>)[cellKey] = { ...cell, formula };
+      }
+    }
+  }
+
+  /**
+   * Makes a tab's row order `target` (the result of mergeAxis): ids missing from it are deleted, ids it adds are
+   * inserted (empty; their cells come with the merge). Ids are taken as given, never minted, and the order record
+   * is not touched (the caller sets the merged one). Returns whether anything changed.
+   */
+  async applyRowOrder(tab: number, target: readonly RowRun[]): Promise<boolean> {
+    const current = this.runsOf(tab);
+    const targetSet = idSetOf(target as RowRun[]);
+    const currentSet = idSetOf(current);
+    const deletes: [number, number][] = [];
+    let at = 0;
+    for (const run of current) {
+      for (const piece of splitBySet(run, targetSet)) {
+        if (!piece.inside) deletes.push([at, piece.run[2]]);
+        at += piece.run[2];
+      }
+    }
+    const inserts: [number, RowRun][] = [];
+    at = 0;
+    for (const run of target) {
+      for (const piece of splitBySet(run as RowRun, currentSet)) {
+        if (!piece.inside) inserts.push([at, piece.run]);
+        at += piece.run[2];
+      }
+    }
+    if (deletes.length === 0 && inserts.length === 0) return false;
+    await this.load(tab, 0);
+    this.convertLoadedFormulas("ids");
+    const info = this.tabs[tab];
+    // Deleted rows leave tombstones so formulas that named them still resolve (to #REF! or a smaller range).
+    for (let i = deletes.length - 1; i >= 0; i--) {
+      const [index, count] = deletes[i];
+      const edit: StructEdit = { kind: "delete", axis: "row", index, count };
+      const tombs = tombstonesFor(new RunAxis(this.runsOf(tab)), index, count);
+      await this.deleteRows(tab, edit);
+      const have = info.layout.tombs ?? { rows: {}, cols: {} };
+      info.layout = { ...editLayout(info.layout, edit), tombs: { ...have, rows: { ...have.rows, ...tombs } } };
+    }
+    for (const [index, run] of inserts) {
+      await this.insertRowsWithIds(tab, index, run);
+      info.layout = editLayout(info.layout, { kind: "insert", axis: "row", index, count: run[2] });
+    }
+    this.epoch++;
+    this.convertLoadedFormulas("a1");
+    this.writeHead(tab);
+    this.emit();
+    return true;
+  }
+
+  /** Like insertRows, but with the given ids (an insert someone else made), and also at the very end. */
+  private async insertRowsWithIds(tab: number, index: number, run: RowRun): Promise<void> {
+    const info = this.tabs[tab];
+    const last = info.chunks[info.chunks.length - 1];
+    const coverage = last.rowStart + last.rowCount;
+    const at = Math.min(index, coverage);
+    const k = at < coverage ? this.chunkFor(tab, at) : info.chunks.length - 1;
+    const body = await this.load(tab, k);
+    const entry = info.chunks[k];
+    const local = at - entry.rowStart;
+    body.cells = moveCells(body.cells, (row, col) => [row >= local ? row + run[2] : row, col]);
+    body.rows = insertRuns(padRuns(body.rows ?? [], entry.rowCount), local, [run]);
+    info.chunks[k] = { ...entry, rowCount: entry.rowCount + run[2], runs: body.rows };
+    for (let j = k + 1; j < info.chunks.length; j++) info.chunks[j] = { ...info.chunks[j], rowStart: info.chunks[j].rowStart + run[2] };
+    info.rows += run[2];
+    this.touch(this.key(tab, k));
+  }
+
+  /** Makes a tab's column order `target` (column ids), the same way as applyRowOrder. */
+  async applyColOrder(tab: number, target: readonly string[]): Promise<boolean> {
+    const info = this.tabs[tab];
+    const current = padCols(info.colIds, info.cols);
+    const keep = new Set(target);
+    const have = new Set(current);
+    if (current.length === target.length && current.every((id, i) => id === target[i])) return false;
+    await this.load(tab, 0);
+    this.convertLoadedFormulas("ids");
+    for (let index = current.length - 1; index >= 0; index--) {
+      if (keep.has(current[index])) continue;
+      const edit: StructEdit = { kind: "delete", axis: "col", index, count: 1 };
+      const tombs = tombstonesFor(new ArrayAxis(padCols(info.colIds, info.cols)), index, 1);
+      this.deleteCols(tab, edit);
+      const old = info.layout.tombs ?? { rows: {}, cols: {} };
+      info.layout = { ...editLayout(info.layout, edit), tombs: { ...old, cols: { ...old.cols, ...tombs } } };
+    }
+    target.forEach((id, index) => {
+      if (have.has(id)) return;
+      info.colIds = [...padCols(info.colIds, info.cols).slice(0, index), id, ...padCols(info.colIds, info.cols).slice(index)];
+      info.cols += 1;
+      this.mapLoadedCells(tab, (row, col) => [row, col >= index ? col + 1 : col]);
+      info.layout = editLayout(info.layout, { kind: "insert", axis: "col", index, count: 1 });
+    });
+    this.epoch++;
+    this.convertLoadedFormulas("a1");
+    this.writeHead(tab);
+    this.emit();
+    return true;
+  }
+
+  /** Sets a tab's order record (after a merge). */
+  setSeq(tab: number, seq: TabSeq): void {
+    this.tabs[tab].layout = { ...this.tabs[tab].layout, seq };
+    this.writeHead(tab);
+  }
+
+  /** Copies the tab's layout into its first chunk (which must be loaded) and marks it changed. */
+  private writeHead(tab: number): void {
+    const head = this.cache.get(this.key(tab, 0));
+    if (!head) return;
+    const layout = this.tabs[tab].layout;
+    for (const key of LAYOUT_KEYS) {
+      const value = layout[key];
+      if (value === undefined) delete head[key];
+      else head[key] = value;
+    }
+    this.touch(this.key(tab, 0));
+  }
+
+  /**
+   * Takes someone else's version of one cell when it is newer (docs/collaboration.md, "Merging" 4). Equal stamps
+   * are settled by comparing the content, so every client keeps the same one. `cell` holds A1 formulas.
+   * Returns whether the store changed. Not an undo step.
+   */
+  async mergeCell(tab: number, row: number, col: number, cell: WorkbookCell): Promise<boolean> {
+    await this.load(tab, this.chunkFor(tab, row));
+    const mine = this.rawCell(tab, row, col);
+    if (mine && !theirsWins(mine, cell)) return false;
+    this.clock.observe(cell.t);
+    this.apply([{ tab, row, col, before: mine, after: cell }], "after");
+    return true;
+  }
+
+  /** Puts a merged layout (positions in this store's order, with merged stamps). Not an undo step. */
+  async putMergedLayout(tab: number, layout: TabLayout): Promise<void> {
+    await this.load(tab, 0);
+    const info = this.tabs[tab];
+    // Personal and bookkeeping keys stay as they are.
+    const next: TabLayout = { ...layout, zoom: info.layout.zoom, tombs: info.layout.tombs, seq: info.layout.seq };
+    for (const key of Object.keys(next) as (keyof TabLayout)[]) if (next[key] === undefined) delete next[key];
+    if (JSON.stringify(next) === JSON.stringify(info.layout)) return;
+    info.layout = next;
+    this.writeHead(tab);
+    this.emit();
+  }
+
+  /** Reports edited cells by id (positions move; ids do not). */
+  private reportCells(changes: readonly Change[]): void {
+    if (!this.onLocalChange) return;
+    const runsByTab = new Map<number, RowRun[]>();
+    const cells: { tab: string; row: string; col: string }[] = [];
+    for (const { tab, row, col } of changes) {
+      let runs = runsByTab.get(tab);
+      if (!runs) runsByTab.set(tab, (runs = padRuns(this.runsOf(tab), this.tabs[tab].rows)));
+      const rowId = rowIdAt(runs, row);
+      const colId = padCols(this.tabs[tab].colIds, this.tabs[tab].cols)[col];
+      if (rowId && colId) cells.push({ tab: this.tabRoots[tab].id, row: rowId, col: colId });
+    }
+    if (cells.length) this.onLocalChange({ kind: "cells", cells });
+  }
+
+  /** Tabs or the title change after the current call (the change itself is not known yet at the start). */
+  private reportMetaSoon(): void {
+    if (this.onLocalChange) queueMicrotask(() => this.onLocalChange?.({ kind: "meta" }));
+  }
+
+  /** The cell as stored (a tombstone included), for sending it live. */
+  storedCell(tab: number, row: number, col: number): WorkbookCell | undefined {
+    return this.rawCell(tab, row, col);
+  }
+
+  /**
+   * Insert/delete steps can no longer be undone (they were sent to collaborators live: undoing them here only would make
+   * the copies disagree). Cell edits stay undoable: an undo is a new, stamped edit that travels like any other.
+   */
+  forgetStructuralUndo(): void {
+    let last = -1;
+    this.undoStack.forEach((step, i) => {
+      if (!Array.isArray(step)) last = i;
+    });
+    if (last >= 0) this.undoStack.splice(0, last + 1);
+    this.emit();
+  }
+
+  /** Makes sure at least `count` blank rows follow the stored ones (a merge keeps the larger tail). */
+  ensureBlankRows(tab: number, count: number): boolean {
+    const info = this.tabs[tab];
+    const last = info.chunks[info.chunks.length - 1];
+    const coverage = last ? last.rowStart + last.rowCount : 0;
+    if (info.rows >= coverage + count) return false;
+    info.rows = coverage + count;
+    this.metaDirty = true;
+    this.metaAt = ++this.changes;
+    this.emit();
+    return true;
+  }
+
+  /** Index of the tab with this id, or -1. */
+  tabIndexById(id: string): number {
+    return this.tabRoots.findIndex((tab) => tab.id === id);
+  }
+
+  /** The root entry of a tab as it is now (names, colours, order, stamps). */
+  tabRoot(tab: number): RootTab {
+    return this.tabRoots[tab];
+  }
+
+  /** The row ids of a tab, in order. */
+  rowRuns(tab: number): RowRun[] {
+    return this.runsOf(tab);
+  }
+
+  /** Puts merged tab properties (name, colour, hidden, order, grid lines) and their stamps. Not an undo step. */
+  setMergedTabMeta(tab: number, patch: Partial<Pick<RootTab, "name" | "color" | "hidden" | "order" | "showGridLines">>, st: Record<string, Stamp>): void {
+    const next = { ...this.tabRoots[tab], ...patch, st };
+    for (const key of Object.keys(next) as (keyof typeof next)[]) if (next[key] === undefined) delete next[key];
+    if (JSON.stringify(next) === JSON.stringify(this.tabRoots[tab])) return;
+    this.tabRoots[tab] = next;
+    if (patch.name !== undefined) this.tabs[tab].name = patch.name;
+    for (const stamp of Object.values(st)) this.clock.observe(stamp);
+    this.metaDirty = true;
+    this.metaAt = ++this.changes;
+    this.emit();
+  }
+
+  /** Puts the tabs back in their merged order (by each tab's `order`, then id). */
+  sortTabsByOrder(): void {
+    const order = this.tabRoots.map((_, i) => i).sort((x, y) => (this.tabRoots[x].order - this.tabRoots[y].order) || (this.tabRoots[x].id < this.tabRoots[y].id ? -1 : 1));
+    if (order.every((old, now) => old === now)) return;
+    const st = this.tabRoots.map((tab) => tab.st);
+    this.remapTabsRaw(order);
+    // remapTabsRaw stamps moves as local edits; a merge only restores the merged order, so keep the merged stamps.
+    this.tabRoots = this.tabRoots.map((tab, now) => ({ ...tab, order: now, ...(st[order[now]] ? { st: st[order[now]] } : {}) }));
+  }
+
+  /**
+   * Adds a tab someone else created: its chunk list points at their (encrypted, unchangeable) blobs, so nothing
+   * is downloaded unless the store lives in memory. `bodies` (by blob address) are given for in-memory stores.
+   */
+  adoptTab(entry: RootTab, chunks: ChunkEntry[], servers: string[], bodies?: Map<string, StoredChunkBody>): number {
+    const last = chunks[chunks.length - 1];
+    const index = this.tabs.length;
+    if (bodies && this.memory) for (const [x, body] of bodies) this.memory.set(x, body);
+    for (const server of servers) if (!this.servers.includes(server)) this.servers.push(server);
+    for (const server of servers) if (!this.root.servers.includes(server)) this.root.servers.push(server);
+    this.tabRoots.push({ ...entry, chunks: chunks.map((c) => ({ ...c })) });
+    this.tabs.push({
+      name: entry.name,
+      chunks: chunks.map((c) => ({ ...c })),
+      indexed: false,
+      rows: last ? last.rowStart + last.rowCount : 0,
+      cols: entry.cols?.length ?? 26,
+      colIds: [...(entry.cols ?? [])],
+      layout: {},
+    });
+    this.forceTabs.add(index);
+    this.metaDirty = true;
+    this.metaAt = ++this.changes;
+    return index;
+  }
+
+  /** Reads an adopted tab's first chunk for its size and layout (like open does). */
+  async openAdoptedTab(tab: number): Promise<void> {
+    const info = this.tabs[tab];
+    if (info.chunks.length === 0) return;
+    const head = await this.load(tab, 0);
+    info.rows = Math.max(info.rows, (head.rowCount as number | undefined) ?? 0);
+    info.cols = Math.max(info.cols, (head.colCount as number | undefined) ?? 0);
+    info.colIds = padCols(info.colIds, info.cols);
+    for (const key of LAYOUT_KEYS) if (head[key] !== undefined) (info.layout as Record<string, unknown>)[key] = head[key];
+    this.convertLoadedFormulas("a1");
+    this.emit();
+  }
+
+  /** Drops tabs someone else deleted (their stamps are kept). Not an undo step. */
+  dropTabsById(ids: ReadonlySet<string>, stamps: Record<string, Stamp>): boolean {
+    const keep = this.tabRoots.map((tab, i) => (ids.has(tab.id) ? -1 : i)).filter((i) => i >= 0);
+    this.rootStamps = { ...this.rootStamps, deletedTabs: { ...(this.rootStamps.deletedTabs ?? {}), ...stamps } };
+    if (keep.length === this.tabRoots.length || keep.length === 0) return false;
+    const deletedTabs = this.rootStamps.deletedTabs;
+    this.remapTabsRaw(keep);
+    this.rootStamps = { ...this.rootStamps, deletedTabs };
+    return true;
+  }
+
+  /** Puts a merged title and its stamp. */
+  setMergedTitle(title: string, stamp: Stamp): void {
+    this.clock.observe(stamp);
+    if (title === this.root.title && this.rootStamps.title === stamp) return;
+    this.root.title = title;
+    this.rootStamps = { ...this.rootStamps, title: stamp };
+    this.metaDirty = true;
+    this.metaAt = ++this.changes;
+    this.emit();
+  }
+
+  /** Records that another writer's version (by event id) is merged in; saved with the next save. */
+  markSeen(author: string, eventId: string): void {
+    // Not a change by itself: a merge that changed nothing needs no save; the record rides along with the next one.
+    this.seen = { ...this.seen, [author]: eventId };
+  }
+
+  /** Sets the sheet's title (stamped, so the newest title wins when versions merge). */
+  setTitle(title: string): void {
+    if (title === this.root.title) return;
+    this.reportMetaSoon();
+    this.root.title = title;
+    this.rootStamps = { ...this.rootStamps, title: this.clock.next() };
+    this.metaDirty = true;
+    this.metaAt = ++this.changes;
+    this.emit();
+  }
+
   /** How many chunks are downloading right now (for a "Loading…" indicator). */
   get loadingCount(): number {
     return this.loading.size;
@@ -517,7 +927,9 @@ export class BigSheetStore {
     const body = this.cache.get(this.key(tab, chunk));
     if (!body) return undefined;
     const start = this.tabs[tab].chunks[chunk].rowStart;
-    return body.cells?.[`${row - start}:${col}`] ?? null;
+    const cell = body.cells?.[`${row - start}:${col}`];
+    // A tombstone (a cleared cell kept for merging) is an empty cell to everyone but the merge.
+    return cell && !isTombstone(cell) ? cell : null;
   }
 
   /** Is the chunk in memory right now? */
@@ -531,6 +943,7 @@ export class BigSheetStore {
     if (!body?.cells) return;
     const start = this.tabs[tab].chunks[chunk].rowStart;
     for (const [key, cell] of Object.entries(body.cells)) {
+      if (isTombstone(cell)) continue;
       const at = key.indexOf(":");
       yield [start + Number(key.slice(0, at)), Number(key.slice(at + 1)), cell];
     }
@@ -598,6 +1011,8 @@ export class BigSheetStore {
     const from = this.chunkFor(tab, r1);
     const to = this.chunkFor(tab, r2);
     const changes: Change[] = [];
+    // One stamp for the whole edit: it is one action, and its cells win or lose together.
+    const stamp = this.clock.next();
     try {
       // One chunk at a time: a range can span more chunks than the cache holds, so each chunk's changes
       // are written (and pinned as edited) before the next one is loaded.
@@ -611,8 +1026,10 @@ export class BigSheetStore {
           for (let col = c1; col <= c2; col++) {
             const before = this.rawCell(tab, row, col);
             const after = change(before ? structuredClone(before) : undefined, row, col);
-            if (JSON.stringify(before) === JSON.stringify(after)) continue;
-            local.push({ tab, row, col, before, after });
+            if (JSON.stringify(withoutStamp(before)) === JSON.stringify(withoutStamp(after))) continue;
+            // A tombstone in place of a cleared cell keeps the clear from losing to an older copy when versions merge.
+            if (!before && !after) continue;
+            local.push({ tab, row, col, before, after: stamped(after, stamp) });
           }
         }
         if (local.length > 0) {
@@ -626,6 +1043,7 @@ export class BigSheetStore {
         this.undoStack.push(changes);
         if (this.undoStack.length > UNDO_STEPS) this.undoStack.shift();
         this.redoStack = [];
+        this.reportCells(changes);
       }
     }
   }
@@ -651,7 +1069,11 @@ export class BigSheetStore {
       this.emit();
       return [];
     }
-    this.apply(step, "before");
+    // Undoing is a new edit as far as collaborators are concerned: it gets a new stamp.
+    const stamp = this.clock.next();
+    const restored = step.map((change) => ({ ...change, before: stamped(change.before, stamp) }));
+    this.apply(restored, "before");
+    this.reportCells(restored);
     this.redoStack.push(step);
     return step.map(({ tab, row, col }) => ({ tab, row, col }));
   }
@@ -659,7 +1081,9 @@ export class BigSheetStore {
   redo(): CellAddress[] {
     const step = this.redoStack.pop();
     if (!step) return [];
-    this.apply(step, "after");
+    const stamp = this.clock.next();
+    this.apply(step.map((change) => ({ ...change, after: stamped(change.after, stamp) })), "after");
+    this.reportCells(step);
     this.undoStack.push(step);
     return step.map(({ tab, row, col }) => ({ tab, row, col }));
   }
@@ -687,6 +1111,8 @@ export class BigSheetStore {
     // Writing what is already there (the same zoom, the same column width) is not a change.
     const differs = LAYOUT_KEYS.some((key) => key in patch && JSON.stringify(patch[key]) !== JSON.stringify(info.layout[key]));
     if (!differs) return;
+    const local = !("lt" in patch);
+    if (local) patch = { ...patch, lt: this.stampLayout(tab, patch) };
     for (const key of LAYOUT_KEYS) {
       if (!(key in patch)) continue;
       const value = patch[key];
@@ -700,6 +1126,47 @@ export class BigSheetStore {
     }
     this.touch(this.key(tab, 0));
     this.emit();
+    if (local) this.onLocalChange?.({ kind: "layout", tab: this.tabRoots[tab].id });
+  }
+
+  /**
+   * Collaboration: the layout stamps after `patch` (docs/collaboration.md, "Stamps"). Sizes and hidden flags are
+   * stamped per column/row id, so two people resizing different columns both keep their change; the rest per key.
+   * Zoom is a personal view setting and is not merged, so it is not stamped.
+   */
+  private stampLayout(tab: number, patch: Partial<TabLayout>): Record<string, Stamp> {
+    const info = this.tabs[tab];
+    const lt = { ...(info.layout.lt ?? {}) };
+    const stamp = this.clock.next();
+    const colIds = padCols(info.colIds, info.cols);
+    const runs = this.runsOf(tab);
+    const idOf = (key: keyof typeof PER_ENTRY_LAYOUT, index: number) =>
+      key === "columnWidths" || key === "hiddenColumns" ? colIds[index] : rowIdAt(runs, index);
+    for (const key of LAYOUT_KEYS) {
+      if (!(key in patch) || key === "zoom" || key === "tombs" || key === "seq" || key === "lt") continue;
+      if (JSON.stringify(patch[key]) === JSON.stringify(info.layout[key])) continue;
+      if (key in PER_ENTRY_LAYOUT) {
+        const entryKey = key as keyof typeof PER_ENTRY_LAYOUT;
+        const changed = new Set<number>();
+        if (entryKey === "columnWidths" || entryKey === "rowHeights") {
+          const before = (info.layout[entryKey] ?? {}) as Record<number, number>;
+          const after = (patch[entryKey] ?? {}) as Record<number, number>;
+          for (const index of new Set([...Object.keys(before), ...Object.keys(after)])) if (before[Number(index)] !== after[Number(index)]) changed.add(Number(index));
+        } else {
+          const before = new Set((info.layout[entryKey] ?? []) as number[]);
+          const after = new Set((patch[entryKey] ?? []) as number[]);
+          for (const index of before) if (!after.has(index)) changed.add(index);
+          for (const index of after) if (!before.has(index)) changed.add(index);
+        }
+        for (const index of changed) {
+          const id = idOf(entryKey, index);
+          if (id) lt[`${PER_ENTRY_LAYOUT[entryKey]}:${id}`] = stamp;
+        }
+      } else {
+        lt[key] = stamp;
+      }
+    }
+    return lt;
   }
 
   // --- undo for structural changes --------------------------------------------------------
@@ -802,8 +1269,56 @@ export class BigSheetStore {
     }
   }
 
+  /**
+   * Collaboration: the order record after this insert or delete (docs/collaboration.md, "Merging" 3). Inserted
+   * ids remember the id they went after and when; deleted ids are remembered so merges keep them deleted.
+   * Called before the edit, while the ids at the edited positions are still known.
+   */
+  private recordStructure(tab: number, edit: StructEdit, info: BigTab): TabSeq {
+    const seq: TabSeq = structuredClone(info.layout.seq ?? {});
+    const stamp = this.clock.next();
+    if (edit.axis === "row") {
+      const runs = this.runsOf(tab);
+      const rows = (seq.rows ??= { o: {}, d: [] });
+      if (edit.kind === "insert") {
+        const last = info.chunks[info.chunks.length - 1];
+        const coverage = last.rowStart + last.rowCount;
+        // Only rows inserted among stored rows get ids now (see insertRows); rows past the end get theirs when saved.
+        if (Math.min(edit.index, info.rows) < coverage) {
+          const after = edit.index > 0 ? (rowIdAt(runs, edit.index - 1) ?? "") : "";
+          rows.o[`${this.idTag}.${this.idCounter}`] = [after, stamp];
+        }
+      } else {
+        const gone = sliceRuns(runs, edit.index, edit.index + edit.count);
+        const deleted = [...rows.d] as RowRun[];
+        for (const run of gone) pushRun(deleted, run);
+        rows.d = deleted;
+      }
+      const next = edit.kind === "insert" ? edit.index : edit.index + edit.count;
+      pinOrigin(rows.o, rowIdAt(runs, next), next > 0 ? (rowIdAt(runs, next - 1) ?? "") : "");
+    } else {
+      const ids = padCols(info.colIds, info.cols);
+      const cols = (seq.cols ??= { o: {}, d: [] });
+      if (edit.kind === "insert") {
+        let after = edit.index > 0 ? (ids[Math.min(edit.index, ids.length) - 1] ?? "") : "";
+        // Same ids insertCols is about to mint.
+        for (let i = 0; i < edit.count; i++) {
+          const id = `x${this.idTag}${this.idCounter + i}`;
+          cols.o[id] = [after, stamp];
+          after = id;
+        }
+      } else {
+        cols.d = [...cols.d, ...ids.slice(edit.index, edit.index + edit.count)];
+      }
+      const next = edit.kind === "insert" ? edit.index : edit.index + edit.count;
+      pinOrigin(cols.o, ids[next], next > 0 ? (ids[next - 1] ?? "") : "");
+    }
+    return seq;
+  }
+
   private async applyEditHeld(tab: number, edit: StructEdit, info: BigTab): Promise<void> {
     const finish = this.beginUndoableChange();
+    const seq = this.recordStructure(tab, edit, info);
     // Rows and columns about to be deleted leave tombstones, so formulas that name them can still resolve.
     let tombs: Tombstones = {};
     if (this.refsById && edit.kind === "delete") {
@@ -815,7 +1330,7 @@ export class BigSheetStore {
     this.epoch++;
 
     const head = this.cache.get(this.key(tab, 0)) as ChunkBody;
-    info.layout = editLayout(info.layout, edit);
+    info.layout = { ...editLayout(info.layout, edit), seq };
     if (Object.keys(tombs).length > 0) {
       const have = info.layout.tombs ?? { rows: {}, cols: {} };
       const axisKey = edit.axis === "row" ? "rows" : "cols";
@@ -829,6 +1344,8 @@ export class BigSheetStore {
     this.touch(this.key(tab, 0));
     finish();
     this.emit();
+    this.onLocalChange?.({ kind: "axis", tab: this.tabRoots[tab].id });
+    this.onLocalChange?.({ kind: "layout", tab: this.tabRoots[tab].id });
   }
 
   private async insertRows(tab: number, edit: StructEdit): Promise<void> {
@@ -844,7 +1361,8 @@ export class BigSheetStore {
       body.cells = moveCells(body.cells, (row, col) => [row >= local ? row + edit.count : row, col]);
       body.rows = insertRuns(padRuns(body.rows ?? [], entry.rowCount), local, mintRows(this.idTag, this.idCounter, edit.count));
       this.idCounter += edit.count;
-      info.chunks[k] = { ...entry, rowCount: entry.rowCount + edit.count, ...(this.refsById ? { runs: body.rows } : {}) };
+      // Chunks that record their row ids (formulas by id, in-memory sheets) keep them current: merges read them.
+      info.chunks[k] = { ...entry, rowCount: entry.rowCount + edit.count, ...(this.refsById || entry.runs ? { runs: body.rows } : {}) };
       for (let j = k + 1; j < info.chunks.length; j++) info.chunks[j] = { ...info.chunks[j], rowStart: info.chunks[j].rowStart + edit.count };
       this.touch(this.key(tab, k));
     }
@@ -901,7 +1419,7 @@ export class BigSheetStore {
             rowStart: start - removed,
             rowCount: entry.rowCount - gone,
             cells: partial.includes(k) ? entry.cells : 0,
-            ...(this.refsById ? { runs: partial.includes(k) ? (this.cache.get(this.key(tab, k)) as ChunkBody).rows : [] } : {}),
+            ...(this.refsById || entry.runs ? { runs: partial.includes(k) ? (this.cache.get(this.key(tab, k)) as ChunkBody).rows : [] } : {}),
           };
           removed += gone;
         } else {
@@ -955,8 +1473,12 @@ export class BigSheetStore {
   }
 
   private changeTab(tab: number, patch: Partial<Pick<RootTab, "name" | "color" | "hidden">>): void {
+    this.reportMetaSoon();
     const finish = this.beginUndoableChange();
-    const next = { ...this.tabRoots[tab], ...patch };
+    const stamp = this.clock.next();
+    const st = { ...(this.tabRoots[tab].st ?? {}) };
+    for (const key of Object.keys(patch)) st[key] = stamp;
+    const next = { ...this.tabRoots[tab], ...patch, st };
     for (const key of Object.keys(next) as (keyof typeof next)[]) if (next[key] === undefined) delete next[key];
     this.tabRoots[tab] = next;
     if (patch.name !== undefined) this.tabs[tab].name = patch.name;
@@ -980,6 +1502,7 @@ export class BigSheetStore {
 
   /** Adds an empty tab at the end and returns its index. It exists in memory until saved. */
   addTab(name: string): number {
+    this.reportMetaSoon();
     const finish = this.beginUndoableChange();
     const index = this.tabs.length;
     const rows = 200;
@@ -990,7 +1513,8 @@ export class BigSheetStore {
       rowStart: 0,
       rowCount: rows,
     };
-    this.tabRoots.push({ id: randomId(8), name, order: index });
+    const created = this.clock.next();
+    this.tabRoots.push({ id: randomId(8), name, order: index, st: { name: created, order: created } });
     this.tabs.push({ name, chunks: [entry], indexed: false, rows, cols, colIds: padCols([], cols), layout: {} });
     const body: ChunkBody = { rows: mintRows(this.idTag, this.idCounter, rows), cells: {} };
     this.idCounter += rows;
@@ -1010,6 +1534,7 @@ export class BigSheetStore {
    * must be saved first, so that what is copied is what the sheet holds.
    */
   duplicateTab(tab: number, name: string): number {
+    this.reportMetaSoon();
     const info = this.tabs[tab];
     if ([...this.dirty].some((key) => key.startsWith(`${tab}:`))) throw new Error("Save your changes first, then copy the tab.");
     const finish = this.beginUndoableChange();
@@ -1024,10 +1549,12 @@ export class BigSheetStore {
       colIds: [...info.colIds],
       layout: structuredClone(info.layout),
     };
+    const created = this.clock.next();
     const entry: RootTab = {
       id: randomId(8),
       name,
       order: at,
+      st: { name: created, order: created, ...(source.color ? { color: created } : {}) },
       cols: [...info.colIds],
       chunks: Array.isArray(source.chunks) ? copy.chunks.map((chunk) => ({ ...chunk })) : source.chunks,
       ...(source.color ? { color: source.color } : {}),
@@ -1049,6 +1576,7 @@ export class BigSheetStore {
    */
   remapTabs(order: number[]): void {
     if (order.length === 0) throw new Error("A workbook needs at least one tab.");
+    this.reportMetaSoon();
     const finish = this.beginUndoableChange();
     this.remapTabsRaw(order);
     finish();
@@ -1099,7 +1627,17 @@ export class BigSheetStore {
       }
     }
     this.tabs = order.map((old) => this.tabs[old]);
-    this.tabRoots = order.map((old, now) => ({ ...this.tabRoots[old], order: now }));
+    // Collaboration: deleted tabs and tabs that moved are stamped (a deleted tab stays deleted when versions merge).
+    const stamp = this.clock.next();
+    const deletedTabs = { ...(this.rootStamps.deletedTabs ?? {}) };
+    this.tabRoots.forEach((tab, old) => {
+      if (!kept.has(old)) deletedTabs[tab.id] = stamp;
+    });
+    if (Object.keys(deletedTabs).length > 0) this.rootStamps = { ...this.rootStamps, deletedTabs };
+    this.tabRoots = order.map((old, now) => {
+      const tab = this.tabRoots[old];
+      return tab.order === now ? { ...tab } : { ...tab, order: now, st: { ...(tab.st ?? {}), order: stamp } };
+    });
     this.metaDirty = true; this.metaAt = ++this.changes;
     this.emit();
   }
@@ -1155,6 +1693,9 @@ export class BigSheetStore {
     // First every changed chunk gets its row ids (rows added past the end get new ids when formulas are stored by id),
     // so that all ids are known before any formula is converted.
     const idsOf = new Map<string, RowRun[]>();
+    // Collaboration: rows added past the end get their ids here; their origin (the row before them) is recorded
+    // in the tab's first chunk, which must then be saved too.
+    const appended = new Set<number>();
     for (const key of keys) {
       const [tab, chunk] = key.split(":").map(Number);
       const body = this.cache.get(key) as ChunkBody;
@@ -1165,6 +1706,15 @@ export class BigSheetStore {
       const missing = entry.rowCount - have;
       let ids: RowRun[];
       if (this.refsById) {
+        if (missing > 0) {
+          const before = concatRuns(...this.tabs[tab].chunks.slice(0, chunk).map((c) => c.runs ?? []), body.rows ?? []);
+          const lastId = before.length ? `${before[before.length - 1][0]}.${before[before.length - 1][1] + before[before.length - 1][2] - 1}` : "";
+          const layout = this.tabs[tab].layout;
+          const seq: TabSeq = structuredClone(layout.seq ?? {});
+          (seq.rows ??= { o: {}, d: [] }).o[`${this.idTag}.${this.idCounter}`] = [lastId, this.clock.next()];
+          layout.seq = seq;
+          appended.add(tab);
+        }
         ids = concatRuns(body.rows ?? [], mintRows(this.idTag, this.idCounter, Math.max(0, missing)));
         this.idCounter += Math.max(0, missing);
         body.rows = ids;
@@ -1173,6 +1723,16 @@ export class BigSheetStore {
         ids = concatRuns(body.rows ?? [], legacyRows(entry.rowStart + have, missing));
       }
       idsOf.set(key, ids);
+    }
+    for (const tab of appended) {
+      const head = this.key(tab, 0);
+      const body = await this.load(tab, 0);
+      body.seq = this.tabs[tab].layout.seq;
+      if (!keys.includes(head)) {
+        keys.push(head);
+        sentAt.set(head, this.dirtyAt.get(head));
+        idsOf.set(head, concatRuns(body.rows ?? []));
+      }
     }
     for (const key of keys) {
       const [tab, chunk] = key.split(":").map(Number);
@@ -1224,9 +1784,14 @@ export class BigSheetStore {
     });
     const { refs: _inherited, ...rest } = this.root;
     void _inherited;
+    const { stamps: _stamps, seen: _seen, ...unstamped } = rest;
+    void _stamps;
+    void _seen;
     const root: SheetRootV2 = {
-      ...rest,
+      ...unstamped,
       ...(this.byId ? { refs: "id" as const } : {}),
+      ...(Object.keys(this.rootStamps).length > 0 ? { stamps: structuredClone(this.rootStamps) } : {}),
+      ...(Object.keys(this.seen).length > 0 ? { seen: { ...this.seen } } : {}),
       updatedAt: Date.now(),
       servers: [...holders],
       // The tab that was open may have been deleted since.
@@ -1288,6 +1853,13 @@ export class BigSheetStore {
     return true;
   }
 }
+
+/** A change made in this store, as live collaboration sends it (by id). */
+export type LocalChange =
+  | { kind: "cells"; cells: { tab: string; row: string; col: string }[] }
+  | { kind: "axis"; tab: string }
+  | { kind: "layout"; tab: string }
+  | { kind: "meta" };
 
 /** Does any row id appear twice in these runs? */
 function hasDuplicateIds(runs: RowRun[]): boolean {

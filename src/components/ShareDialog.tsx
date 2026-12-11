@@ -6,9 +6,11 @@ import {
   Link2,
   Loader2,
   LockKeyhole,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   UserPlus,
+  Users,
 } from "lucide-react";
 import { Dialog } from "./Dialog";
 import { Avatar } from "./Avatar";
@@ -24,10 +26,13 @@ export function ShareDialog({
   open,
   onClose,
   entry,
+  onEntryChanged,
 }: {
   open: boolean;
   onClose: () => void;
   entry: LibraryEntry;
+  /** The sheet moved to a new address (collaboration was turned on): the page should follow it. */
+  onEntryChanged?: (entry: LibraryEntry) => void;
 }) {
   const auth = useAuth();
   const library = useLibrary();
@@ -38,6 +43,9 @@ export function ShareDialog({
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const collab = !!entry.collab;
+  const linkEditing = entry.collab?.mode === "link" && !!entry.collab.linkWriteKey;
   const [copied, setCopied] = useState("");
 
   const isOwner = entry.role === "owner";
@@ -56,8 +64,42 @@ export function ShareDialog({
     setError("");
     setBusy(null);
     setConfirmRemove(null);
+    setConfirmReset(false);
     setCopied("");
   }, [open]);
+
+  /** Runs one owner action with the busy flag and error handling. */
+  const act = async (key: string, work: () => Promise<void>) => {
+    setBusy(key);
+    setError("");
+    try {
+      await work();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Something went wrong.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const turnOnCollaboration = () =>
+    act("upgrade", async () => {
+      const next = await library.enableCollaboration(entry);
+      toast("Live collaboration is on. The sheet has new keys; old links no longer open it.", "success");
+      onEntryChanged?.(next);
+    });
+
+  const toggleLinkEditing = (on: boolean) =>
+    act("link-mode", async () => {
+      await library.setLinkEditing(entry, on);
+      toast(on ? "Anyone with the edit link can now edit." : "Edit links no longer work.", "success");
+    });
+
+  const resetAllLinks = () =>
+    act("reset", async () => {
+      await library.resetLinks(entry);
+      setConfirmReset(false);
+      toast("All links were reset. People you invited keep their access.", "success");
+    });
 
   useEffect(() => {
     if (!open) return;
@@ -83,7 +125,8 @@ export function ShareDialog({
       const pubkey = parsePubkey(npub);
       if (pubkey === auth.pubkey) throw new Error("That's you. You already have access.");
       if (pubkey === entry.ownerPubkey) throw new Error("The owner already has access.");
-      await profiles.ensureProfiles([pubkey]);
+      // Their name and picture are nice to have, not worth a wait: the lookup runs alongside.
+      void profiles.ensureProfiles([pubkey]);
       const profile = profiles.profileFor(pubkey);
       const collaborator: Collaborator = {
         pubkey,
@@ -180,7 +223,9 @@ export function ShareDialog({
                   {isOwner ? (
                     removing ? (
                       <div className="access-confirm">
-                        <span>Remove?</span>
+                        <span title={collab ? "They keep what they already saw, but can't read or change anything from now on. Links you shared stop working; invited people keep access." : undefined}>
+                          {collab ? "Remove? Links will be reset." : "Remove?"}
+                        </span>
                         <button
                           type="button"
                           className="btn btn-danger btn-xs"
@@ -275,6 +320,22 @@ export function ShareDialog({
             </div>
           )}
 
+          {isOwner && !collab && (
+            <div className="callout callout-info share-upgrade">
+              <Users size={16} />
+              <div>
+                <p>
+                  Turn on live collaboration: everyone edits at the same time, edits merge cell by cell, and removing
+                  someone really cuts them off. The sheet moves to new keys, so links you shared before stop working;
+                  people you invited are invited again.
+                </p>
+                <button type="button" className="btn btn-primary btn-sm" disabled={!!busy} onClick={() => void turnOnCollaboration()}>
+                  {busy === "upgrade" ? <Loader2 size={14} className="spin" /> : <Users size={14} />} Turn on collaboration
+                </button>
+              </div>
+            </div>
+          )}
+
           {error && (
             <div className="callout callout-error">
               <AlertCircle size={16} />
@@ -303,7 +364,17 @@ export function ShareDialog({
               </span>
               {copied === "view" ? <Check size={16} /> : <Copy size={16} />}
             </button>
-            {entry.editKey && (
+            {collab && isOwner && (
+              <label className="link-toggle">
+                <input type="checkbox" checked={linkEditing} disabled={!!busy} onChange={(event) => void toggleLinkEditing(event.target.checked)} />
+                <span>
+                  <strong>Anyone with the edit link can edit</strong>
+                  <small>Off: only people you invite can edit.</small>
+                </span>
+                {busy === "link-mode" && <Loader2 size={14} className="spin" />}
+              </label>
+            )}
+            {(collab ? linkEditing : !!entry.editKey) && (
               <button
                 type="button"
                 className="link-action"
@@ -322,12 +393,32 @@ export function ShareDialog({
           </div>
         </section>
 
-        <div className="callout callout-warning">
+        {collab && isOwner && (
+          <div className="link-reset">
+            {confirmReset ? (
+              <>
+                <span>Every link stops working (invited people keep access). Continue?</span>
+                <button type="button" className="btn btn-danger btn-xs" disabled={!!busy} onClick={() => void resetAllLinks()}>
+                  {busy === "reset" ? <Loader2 size={12} className="spin" /> : "Reset links"}
+                </button>
+                <button type="button" className="btn btn-ghost btn-xs" onClick={() => setConfirmReset(false)}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmReset(true)}>
+                <RefreshCw size={14} /> Reset all links
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="callout callout-info">
           <AlertCircle size={16} />
           <p>
-            Removing access prevents new grants, but anyone who already opened this
-            sheet may have a local copy. Treat access removal as future-facing, not
-            a retroactive wipe.
+            {collab
+              ? "Everyone writes their own encrypted copy and edits merge cell by cell. Removing someone moves the sheet to new keys: they keep what they already saw, but nothing written afterwards."
+              : "Removing access prevents new grants, but anyone who already opened this sheet may have a local copy. Turn on collaboration to really cut people off."}
           </p>
         </div>
       </div>

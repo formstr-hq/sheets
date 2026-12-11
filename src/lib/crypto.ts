@@ -7,22 +7,24 @@ import {
   type EventTemplate,
 } from "nostr-tools";
 import { bytesToHex, hexToBytes } from "nostr-tools/utils";
-import { KIND_SHEET, CLIENT_TAG } from "./constants";
+import { KIND_SHEET } from "./constants";
 import type { SheetDocument } from "./types";
 import { normalizeWorkbook } from "./workbook";
+import { padCols, padRuns } from "./workbook/ids";
+import { ArrayAxis, RunAxis, formulaToIds } from "./v2/idRefs";
 import type { FileSigner } from "@formstr/drive-sdk";
 import {
   FRAME_TYPE_TAB_INDEX,
   NoStorageServerError,
   ROOT_MAX_BYTES,
   ROOT_VERSION,
+  ROOT_VERSION_COLLAB,
   assertOpenable,
   buildBlossomRoot,
   isSheetRootV2,
   parseRootV2,
   rootSize,
   serializeRoot,
-  storageOf,
   type BlobRef,
   type ChunkEntry,
   type SheetRootV2,
@@ -200,7 +202,7 @@ async function buildBlossomRootFor(
     chunks.map((chunk) => {
       const held = chunk.reuse as ChunkMemory;
       // Position can move even when the content (and so the blob) did not.
-      return { ...held, id: chunk.id, rowStart: chunk.rowStart, rowCount: chunk.rowCount };
+      return { ...held, id: chunk.id, rowStart: chunk.rowStart, rowCount: chunk.rowCount, ...(chunk.runs ? { runs: chunk.runs } : {}) };
     }),
   );
   doc.sheets.forEach((sheet, index) => known?.set(sheet.id, memory[index]));
@@ -222,9 +224,14 @@ export async function finishBlossomRoot(
 ): Promise<SheetRootV2> {
   const holders = sanitizeServers(memory.flat().flatMap((chunk) => chunk.servers));
   const lists: (ChunkEntry[] | { index: BlobRef })[] = memory.map((tab) =>
-    tab.map(({ id, ref, rowStart, rowCount, cells }) =>
-      cells === undefined ? { id, ref, rowStart, rowCount } : { id, ref, rowStart, rowCount, cells },
-    ),
+    tab.map(({ id, ref, rowStart, rowCount, cells, runs }) => ({
+      id,
+      ref,
+      rowStart,
+      rowCount,
+      ...(cells === undefined ? {} : { cells }),
+      ...(runs ? { runs } : {}),
+    })),
   );
 
   // Keep the root under its size limit: move the longest chunk lists into tab-index blobs.
@@ -294,7 +301,24 @@ export async function buildSheetEvent(params: {
   onSize?: (bytes: number) => void;
 }): Promise<Event> {
   const createdAt = params.createdAt ?? Math.floor(Date.now() / 1000);
-  const rootValue = await buildBlossomRootFor(params.document, params.blossom, params.editKey).catch((error: unknown) => {
+  const rootValue = await buildSheetRoot(params);
+  return sheetEventFromRoot({ ...params, createdAt }, rootValue);
+}
+
+/**
+ * Uploads a document's chunks and returns the root pointing at them (not signed or encrypted). A collaborative
+ * sheet (`collab`) is written as a v3 root: formulas stored by id, so they stay right when versions with different
+ * row orders merge (docs/collaboration.md).
+ */
+export async function buildSheetRoot(params: {
+  document: SheetDocument;
+  editKey: string;
+  blossom?: BlossomContext;
+  collab?: boolean;
+  onSize?: (bytes: number) => void;
+}): Promise<SheetRootV2> {
+  const document = params.collab ? withFormulasById(params.document) : params.document;
+  const rootValue = await buildBlossomRootFor(document, params.blossom, params.editKey).catch((error: unknown) => {
     // A missing server list is retried by the caller; anything else is a failed upload.
     if (!(error instanceof NoStorageServerError)) {
       params.blossom?.onProgress?.({
@@ -311,8 +335,34 @@ export async function buildSheetEvent(params: {
     }
     throw error;
   });
+  if (params.collab) {
+    rootValue.refs = "id";
+    rootValue.v = ROOT_VERSION_COLLAB;
+  }
   params.onSize?.(storedBytesOf(rootValue));
-  return sheetEventFromRoot({ ...params, createdAt }, rootValue);
+  return rootValue;
+}
+
+/** A copy of the document whose formulas name rows and columns by id (spec 4.1), as v3 roots store them. */
+export function withFormulasById(doc: SheetDocument): SheetDocument {
+  const tabs = doc.sheets.map((sheet) => ({
+    id: sheet.id,
+    name: sheet.name,
+    rows: new RunAxis(padRuns(sheet.rowIds ?? [], sheet.rowCount)),
+    cols: new ArrayAxis(padCols(sheet.colIds, sheet.colCount)),
+  }));
+  return {
+    ...doc,
+    sheets: doc.sheets.map((sheet) => {
+      let cells = sheet.cells;
+      for (const [key, cell] of Object.entries(sheet.cells)) {
+        if (!cell.formula) continue;
+        if (cells === sheet.cells) cells = { ...sheet.cells };
+        cells[key] = { ...cell, formula: formulaToIds(cell.formula.replace(/^=/, ""), { tabs, current: sheet.id }) };
+      }
+      return { ...sheet, cells, rowIds: padRuns(sheet.rowIds ?? [], sheet.rowCount), colIds: padCols(sheet.colIds, sheet.colCount) };
+    }),
+  };
 }
 
 /** Encrypts a finished root with the view key and signs it with the sheet's edit key (no signer prompt). */
@@ -327,11 +377,7 @@ export function sheetEventFromRoot(
     created_at: createdAt,
     tags: [
       ["d", params.sheetId],
-      ["t", "formstr-sheet"],
-      ["client", CLIENT_TAG],
-      ["encrypted", "nip44"],
       ["v", String(ROOT_VERSION)],
-      ["storage", storageOf(rootValue)],
     ],
     content: encryptWithSecret(root, params.viewKey),
   };
@@ -383,7 +429,7 @@ export function buildSheetDeletionEvent(params: {
     kind: 5,
     created_at: params.createdAt ?? Math.floor(Date.now() / 1000),
     tags,
-    content: "Delete spreadsheet",
+    content: "",
   };
   return finalizeEvent(template, hexToBytes(params.editKey));
 }

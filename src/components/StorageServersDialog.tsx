@@ -32,7 +32,8 @@ export function StorageServersDialog({ open, onClose }: { open: boolean; onClose
       .then((list) => {
         if (cancelled) return;
         setLoaded(list);
-        setServers(list);
+        // Keep anything typed in while the lookup ran (an empty list takes the full timeout to arrive).
+        setServers((current) => [...list, ...current.filter((url) => !list.includes(url))]);
       })
       .catch(() => {
         if (cancelled) return;

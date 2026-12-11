@@ -89,6 +89,11 @@ function collectEvents(
   });
 }
 
+/** Several filters in one subscription: it settles shortly after the last event of any of them, not once per filter. */
+export function fetchEventsMany(relays: string[], filters: Filter[], timeoutMs = 7000): Promise<Event[]> {
+  return collectEvents(relays, filters, timeoutMs);
+}
+
 export function fetchEvents(
   relays: string[],
   filter: Filter,
@@ -192,6 +197,41 @@ export function subscribeSheet(
     { relays },
   );
   return () => handle.unobserve();
+}
+
+/** Every writer's versions of a collaborative sheet, and its roster, as they arrive (docs/collaboration.md). */
+export function subscribeCollab(
+  relays: string[],
+  anchor: string,
+  sheetId: string,
+  onEvent: (event: Event) => void,
+): () => void {
+  const coordinate = `${KIND_SHEET}:${anchor}:${sheetId}`;
+  const handle = dataLayer.observe(
+    [
+      { kinds: [KIND_SHEET], "#a": [coordinate] },
+      { kinds: [KIND_SHEET], authors: [anchor], "#d": [sheetId] },
+      { kinds: [33463], authors: [anchor], "#d": [sheetId] },
+    ],
+    { onEvent: (event) => onEvent(event as Event) },
+    { relays },
+  );
+  return () => handle.unobserve();
+}
+
+/** Live events of a collaborative sheet's room (ephemeral; only what arrives from now on). */
+export function subscribeLive(relays: string[], room: string, onEvent: (event: Event) => void): () => void {
+  const handle = dataLayer.observe(
+    [{ kinds: [21460], "#a": [room], since: Math.floor(Date.now() / 1000) - 5 }],
+    { onEvent: (event) => onEvent(event as Event) },
+    { relays },
+  );
+  return () => handle.unobserve();
+}
+
+/** Sends an event to relays without waiting for anyone to confirm (live events: a missed one comes with the next save). */
+export function sendQuietly(event: Event, relays: string[]): void {
+  void dataLayer.publishEvent(event, { relays: mergeRelays(relays) }).catch(() => undefined);
 }
 
 /** The user's Blossom servers (BUD-03 kind 10063). Empty when they have not set any. */

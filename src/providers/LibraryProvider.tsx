@@ -11,7 +11,6 @@ import {
 import { nip19, type Event } from "nostr-tools";
 import type { Sheet } from "../lib/legacy/fortuneFormat";
 import {
-  CLIENT_TAG,
   KIND_APP_DATA,
   KIND_BLOSSOM_SERVERS,
   UPLOAD_PREFS_D,
@@ -23,6 +22,7 @@ import {
 import {
   buildSheetDeletionEvent,
   buildSheetEvent,
+  buildSheetRoot,
   decodeSheetEvent,
   decryptWithSecret,
   generateDocKeys,
@@ -42,11 +42,15 @@ import {
   fetchUserRelays,
   parseCoordinate,
   publishEvent,
+  sendQuietly,
+  subscribeCollab,
+  subscribeLive,
   subscribeSheet,
 } from "../lib/nostr";
+import { buildLiveEvent, readLiveEvent, roomOf, type LiveMessage, type LivePayload } from "../lib/collab/live";
 import { createWorkbookFromFortune } from "../lib/workbook";
-import { BlobUnavailableError, isSheetRootV2, NoStorageServerError, SheetTooLargeToOpenError, type SheetRootV2 } from "../lib/v2/root";
-import { deleteBlobs, editKeySigner, mergeServers } from "../lib/v2/blossom";
+import { BlobUnavailableError, isSheetRootV2, NoStorageServerError, resolveChunks, SheetTooLargeToOpenError, type SheetRootV2 } from "../lib/v2/root";
+import { deleteBlobs, downloadTabBody, editKeySigner, mergeServers } from "../lib/v2/blossom";
 import { BlobJanitor, holdsOfMemory, holdsOfRoot, loadPendingDeletes, savePendingDeletes, type BlobHold } from "../lib/v2/cleanup";
 import { uploadProgress } from "../lib/v2/progress";
 import { templateById } from "../lib/templates";
@@ -55,6 +59,7 @@ import {
   loadHiddenCoordinates,
   loadLibraryCache,
   loadUploadPrefs,
+  removeDocCache,
   saveUploadPrefs as persistUploadPrefs,
   type UploadPrefs,
   saveDocCache,
@@ -74,6 +79,32 @@ import type {
 } from "../lib/types";
 import type { FileSigner } from "@formstr/drive-sdk";
 import { useAuth, type ActiveSigner } from "./AuthProvider";
+import { publicOrigin } from "../lib/platform";
+import { BigSheetStore } from "../lib/v2/bigSheet";
+import { mergeVersion } from "../lib/collab/merge";
+import { parseRootV2, assertOpenable } from "../lib/v2/root";
+import { normalizeWorkbook } from "../lib/workbook";
+import {
+  accepted,
+  buildRosterEvent,
+  buildVersionEvent,
+  currentRoster,
+  KIND_INVITE,
+  KIND_ROSTER,
+  newAuthorKey,
+  publicKeyOf,
+  readVersion,
+  unwrapInvitation,
+  wrapInvitation,
+  type Invitation,
+  type Roster,
+  type SheetKeys,
+  type Version,
+} from "../lib/collab/versions";
+import { entryFromInvitation, entryFromLinkKeys, latestInvitations, linkKeys } from "../lib/collab/sharing";
+import { libraryDTag } from "../lib/libraryTag";
+import { canWrite, fetchCollabState, isCollab, myAuthor, sheetKeysOf, storedWriterSecret, writerFor } from "../lib/collab/sheetCollab";
+import type { TheirVersion } from "../lib/collab/merge";
 
 /** Shown when a relay accepted a save but does not hold it when asked. */
 const NOT_STORED_MESSAGE = "A relay said it saved your sheet but doesn't have it. Your work is safe on this device; we'll try again.";
@@ -106,7 +137,19 @@ interface LibraryContextValue {
     role: "viewer" | "editor",
   ) => Promise<void>;
   revokeAccess: (entry: LibraryEntry, pubkey: string) => Promise<void>;
+  /** Turns a sheet from before collaboration into a collaborative one (new keys and address); returns the new entry. */
+  enableCollaboration: (entry: LibraryEntry) => Promise<LibraryEntry>;
+  /** Collaborative sheets: turns editing by link on (a new edit link) or off. */
+  setLinkEditing: (entry: LibraryEntry, on: boolean) => Promise<LibraryEntry>;
+  /** Collaborative sheets: moves the sheet to new keys (every link stops working; invited people keep access). */
+  resetLinks: (entry: LibraryEntry) => Promise<LibraryEntry>;
   subscribeToEntry: (entry: LibraryEntry, onEvent: (event: Event) => void) => () => void;
+  /** Collaborative sheets: the other writers' versions (to merge into a sheet opened in large-sheet mode). */
+  collabVersions: (entry: LibraryEntry, except?: string) => Promise<TheirVersion[]>;
+  /** Collaborative sheets: what an event from subscribeToEntry means — a version to merge, or null. */
+  readIncoming: (entry: LibraryEntry, event: Event) => TheirVersion | null;
+  /** Collaborative sheets: the live channel (changes and cursors as they happen). Close it when the sheet closes. */
+  openLive: (entry: LibraryEntry, onMessage: (message: LiveMessage) => void) => { send: (payload: Omit<LivePayload, "v" | "att">) => void; close: () => void };
   buildShareLink: (entry: LibraryEntry, mode: "view" | "edit") => string;
   /** The user's Blossom servers (their kind 10063 list), where large sheets are stored. */
   blossomServers: string[];
@@ -248,7 +291,6 @@ async function loadMetaEntries(
   for (const event of events) {
     const d = event.tags.find((tag) => tag[0] === "d")?.[1];
     if (!d) continue;
-    timestamps.set(d, Math.max(timestamps.get(d) ?? 0, event.created_at));
     try {
       const json = await signer.nip44Decrypt(pubkey, event.content);
       const parsed = JSON.parse(json) as SheetMetaPayload | SheetIndexPayload;
@@ -265,9 +307,14 @@ async function loadMetaEntries(
         continue;
       }
       const meta = parsed as SheetMetaPayload;
+      // The sheet's address comes from the entry itself: the tag is a hash (lib/libraryTag.ts), or the address
+      // in entries saved before that.
+      const coordinate = (meta.entry as { coordinate?: unknown } | undefined)?.coordinate;
+      const key = typeof coordinate === "string" && coordinate ? coordinate : d;
+      timestamps.set(key, Math.max(timestamps.get(key) ?? 0, event.created_at));
       if (meta.deleted) {
-        deleted.add(d);
-        entries.delete(d);
+        deleted.add(key);
+        entries.delete(key);
         continue;
       }
       const entry = normalizeEntry(meta.entry ?? meta);
@@ -281,6 +328,36 @@ async function loadMetaEntries(
   }
 
   return { entries: Array.from(entries.values()), deleted, timestamps };
+}
+
+/** Invitations already opened on this device, by gift-wrap id (opening one costs signer decryptions, often prompts). */
+function openedInvitations(pubkey: string): Record<string, { invitation: Invitation; sender: string; createdAt: number } | null> {
+  try {
+    return JSON.parse(localStorage.getItem(`formstr-sheets:invitations:${pubkey}`) ?? "{}");
+  } catch {
+    return {};
+  }
+}
+
+/** Collaborative sheets shared with the user: NIP-59 invitations (the newest per sheet and sender counts). */
+async function loadInvitationEntries(signer: ActiveSigner, pubkey: string, relays: string[]): Promise<LibraryEntry[]> {
+  const wraps = await fetchEvents(relays, { kinds: [1059], "#p": [pubkey], "#k": [String(KIND_INVITE)], limit: 500 }, 8000);
+  const opened = openedInvitations(pubkey);
+  let learned = false;
+  for (const wrap of wraps) {
+    if (wrap.id in opened) continue;
+    opened[wrap.id] = await unwrapInvitation(signer, wrap);
+    learned = true;
+  }
+  if (learned) {
+    try {
+      localStorage.setItem(`formstr-sheets:invitations:${pubkey}`, JSON.stringify(opened));
+    } catch {
+      // Storage full: they are opened again next time.
+    }
+  }
+  const received = wraps.flatMap((wrap) => opened[wrap.id] ?? []);
+  return latestInvitations(received).flatMap((item) => entryFromInvitation(item.invitation, item.sender, item.createdAt) ?? []);
 }
 
 async function loadGrantEntries(
@@ -465,7 +542,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   // Cards whose size is not known yet get it from the sheet's latest event (a small download; the blobs are not fetched).
   const sizeLookups = useRef(new Set<string>());
   useEffect(() => {
-    const missing = entries.filter((entry) => !entry.storedBytes && !sizesRef.current.has(entry.coordinate) && !sizeLookups.current.has(entry.coordinate));
+    const missing = entries.filter((entry) => !entry.draft && !entry.storedBytes && !sizesRef.current.has(entry.coordinate) && !sizeLookups.current.has(entry.coordinate));
     if (missing.length === 0 || relays.length === 0) return;
     let stopped = false;
     void (async () => {
@@ -497,27 +574,34 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const buildEvent = useCallback(
-    async (coordinate: string, params: Omit<Parameters<typeof buildSheetEvent>[0], "blossom">) => {
-      const attempt = (servers: string[]) => {
+    async (
+      coordinate: string,
+      params: Omit<Parameters<typeof buildSheetEvent>[0], "blossom"> & {
+        /** A collaborative sheet: the result is this writer's version (docs/collaboration.md). */
+        collab?: { keys: SheetKeys; epoch: number; secret: string; attestation?: Event };
+      },
+    ) => {
+      const attempt = async (servers: string[]) => {
         // Unticked servers are never uploaded to (they are still used to read sheets).
         const { off } = prefsRef.current;
         const ticked = servers.filter((url) => !off.includes(url));
         // Someone with no servers of their own (a share link) uploads to where the sheet already lives.
         const targets = ticked.length > 0 ? ticked : holdersFor(coordinate);
-        return buildSheetEvent({
-          ...params,
-          onSize: (bytes) => noteSize(coordinate, bytes),
-          blossom: {
-            servers: targets,
-            // Every ticked server gets every blob.
-            replicas: targets.length,
-            // Signed-in users sign uploads with their own account (servers such as blossom.formstr.app only accept known
-            // accounts, like Formstr Drive); someone with only a share link signs with the sheet's edit key.
-            signer: signer ?? undefined,
-            reuse: reuseFor(coordinate),
-            onProgress: uploadProgress.report,
-          },
-        });
+        const blossom = {
+          servers: targets,
+          // Every ticked server gets every blob.
+          replicas: targets.length,
+          // Signed-in users sign uploads with their own account (servers such as blossom.formstr.app only accept known
+          // accounts, like Formstr Drive); someone with only a share link signs with the sheet's edit key.
+          signer: signer ?? undefined,
+          reuse: reuseFor(coordinate),
+          onProgress: uploadProgress.report,
+        };
+        const onSize = (bytes: number) => noteSize(coordinate, bytes);
+        if (!params.collab) return buildSheetEvent({ ...params, onSize, blossom });
+        const root = await buildSheetRoot({ document: params.document, editKey: params.editKey, collab: true, onSize, blossom });
+        const { keys, epoch, secret, attestation } = params.collab;
+        return buildVersionEvent({ keys, epoch, root, secret, attestation, createdAt: params.createdAt });
       };
       try {
         return await attempt(serversRef.current);
@@ -533,7 +617,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const persistEntry = useCallback(
     async (entry: LibraryEntry, deleted = false) => {
-      if (!signer || !pubkey || entry.source === "grant") return;
+      if (!signer || !pubkey || entry.source === "grant" || entry.draft) return;
       const payload: SheetMetaPayload = {
         version: 1,
         entry,
@@ -547,11 +631,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const signed = await signer.signEvent({
         kind: KIND_SHEET_META,
         created_at: createdAt,
-        tags: [
-          ["d", entry.coordinate],
-          ["client", CLIENT_TAG],
-          ["encrypted", "nip44"],
-        ],
+        tags: [["d", await libraryDTag(entry)]],
         content,
       });
       await publishEvent(signed, relays);
@@ -601,7 +681,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     try {
       const [metaResult, grantResult] = await Promise.allSettled([
         loadMetaEntries(signer, pubkey, relays),
-        loadGrantEntries(signer, pubkey, relays),
+        Promise.all([loadGrantEntries(signer, pubkey, relays), loadInvitationEntries(signer, pubkey, relays).catch(() => [])]).then(([grants, invites]) => [
+          ...invites,
+          ...grants.filter((grant) => !invites.some((invite) => invite.coordinate === grant.coordinate)),
+        ]),
       ]);
 
       if (metaResult.status === "fulfilled") {
@@ -636,7 +719,11 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         setError("Couldn't load your library metadata. Shared sheets still loaded.");
       }
 
-      const merged = [...indexEntries, ...grantEntries].sort(
+      // Unsaved sheets exist only on this device, so the relays cannot list them.
+      const drafts = entriesRef.current.filter(
+        (entry) => entry.draft && !indexEntries.some((owned) => owned.coordinate === entry.coordinate),
+      );
+      const merged = [...drafts, ...indexEntries, ...grantEntries].sort(
         (a, b) => (b.lastOpenedAt ?? b.updatedAt) - (a.lastOpenedAt ?? a.updatedAt),
       );
       replaceEntries(merged);
@@ -678,13 +765,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         createdAt: now,
         updatedAt: now,
       };
-      const event = await buildEvent(coordinateFor(keys.editPubkey, id), {
-        sheetId: id,
-        document: finalDocument,
-        viewKey: keys.viewKey,
-        editKey: keys.editKey,
-        createdAt: Math.floor(now / 1000),
-      });
+      // Nothing is uploaded or published until the sheet is first saved (see LibraryEntry.draft).
       const ownerProfile = profileFor(pubkey);
       const entry: LibraryEntry = {
         id,
@@ -703,28 +784,17 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         template,
         color,
         relayHints: relays.slice(0, 3),
-        lastEventAt: event.created_at * 1000,
-        lastEventId: event.id,
         source: "owned",
-        storedBytes: sizesRef.current.get(coordinateFor(keys.editPubkey, id)),
+        draft: true,
+        // Every new sheet is collaborative (docs/collaboration.md); with no roster it has one writer, its owner.
+        collab: { epoch: 1, viewKeys: { "1": keys.viewKey } },
       };
 
-      saveDocCache(entry, finalDocument, {
-        savedAt: now,
-        eventCreatedAt: event.created_at * 1000,
-        eventId: event.id,
-        pending: true,
-      });
-
-      const next = [entry, ...entriesRef.current.filter((item) => item.coordinate !== entry.coordinate)];
-      replaceEntries(next);
-      void publishEvent(event, relays).catch(() => {});
-      void persistEntry(entry).catch(() => {
-        setError("The sheet is saved on this device, but its library metadata didn't reach a relay.");
-      });
+      saveDocCache(entry, finalDocument, { savedAt: now, pending: false });
+      replaceEntries([entry, ...entriesRef.current.filter((item) => item.coordinate !== entry.coordinate)]);
       return entry;
     },
-    [buildEvent, persistEntry, profileFor, pubkey, relays, replaceEntries, signer],
+    [profileFor, pubkey, relays, replaceEntries, signer],
   );
 
   const createSheet = useCallback(
@@ -739,7 +809,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const importDocument = useCallback(
     async (title: string, sheets: Sheet[]) => {
       const document = createWorkbookFromFortune(title, sheets);
-      return createFromDocument(title, document, "import", "#FF5A36");
+      return createFromDocument(title, document, "import", "#E5484D");
     },
     [createFromDocument],
   );
@@ -780,7 +850,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         updatedAt: root.updatedAt,
         sharedWith: [],
         template: "import",
-        color: "#FF5A36",
+        color: "#E5484D",
         relayHints: relays.slice(0, 3),
         lastEventAt: event.created_at * 1000,
         lastEventId: event.id,
@@ -798,13 +868,13 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const bigSheetUpload = useCallback(
     (entry: LibraryEntry) => {
-      if (!entry.editKey) throw new Error("You can only view this sheet.");
+      if (!canWrite(entry)) throw new Error("You can only view this sheet.");
       const ticked = serversRef.current.filter((url) => !prefsRef.current.off.includes(url));
       const targets = ticked.length > 0 ? ticked : holdersFor(entry.coordinate);
       return {
         servers: targets,
         replicas: targets.length,
-        signer: signer ?? editKeySigner(entry.editKey),
+        signer: signer ?? editKeySigner(entry.editKey ?? storedWriterSecret(entry.coordinate)),
       };
     },
     [holdersFor, signer],
@@ -812,10 +882,16 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const publishBigRoot = useCallback(
     async (entry: LibraryEntry, root: SheetRootV2) => {
-      if (!entry.editKey) throw new Error("You can only view this sheet.");
+      if (!canWrite(entry)) throw new Error("You can only view this sheet.");
       const previous = entry.lastEventAt ? Math.floor(entry.lastEventAt / 1000) : 0;
       const createdAt = Math.max(Math.floor(Date.now() / 1000), previous + 1);
-      const event = sheetEventFromRoot({ sheetId: entry.id, viewKey: entry.viewKey, editKey: entry.editKey, createdAt }, root);
+      let event: Event;
+      if (isCollab(entry)) {
+        const writer = await writerFor(entry, signer);
+        event = buildVersionEvent({ keys: sheetKeysOf(entry), epoch: entry.collab?.epoch ?? 1, root, secret: writer.secret, attestation: writer.attestation, createdAt });
+      } else {
+        event = sheetEventFromRoot({ sheetId: entry.id, viewKey: entry.viewKey, editKey: entry.editKey as string, createdAt }, root);
+      }
       const result = await publishEvent(event, relays);
       if ((await confirmStored(event, result.relays)) === "missing") throw new Error(NOT_STORED_MESSAGE);
       replaceEntries(
@@ -832,7 +908,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         ),
       );
     },
-    [relays, replaceEntries],
+    [relays, replaceEntries, signer],
   );
 
   const getEntry = useCallback(
@@ -863,6 +939,12 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       if (hash.startsWith(SHARE_HASH_PREFIX)) {
         const keys = decodeNKeys(hash.slice(SHARE_HASH_PREFIX.length));
         if (!isHexKey(keys.viewKey)) return null;
+        const collabEntry = entryFromLinkKeys(keys, { id: decoded.data.identifier, anchor: decoded.data.pubkey, relays: decoded.data.relays });
+        if (collabEntry) {
+          // Someone already in the library (the owner, an invited editor) keeps what they have.
+          if (existing?.collab && (existing.role === "owner" || existing.source === "grant")) return existing;
+          return { ...collabEntry, title: existing?.title ?? collabEntry.title, ownerPubkey: existing?.ownerPubkey ?? "", ownerName: existing?.ownerName };
+        }
         const editKey = keys.editKey && isHexKey(keys.editKey) ? keys.editKey : undefined;
         return {
           id: decoded.data.identifier,
@@ -883,7 +965,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           lastEventId: existing?.lastEventId,
         };
       }
-      return existing ?? null;
+      // No keys in the address: nothing to add to the library's own entry (which the editor reads live). Returning a
+      // snapshot of it here made stale fields win (a sheet still marked unsaved after its first save).
+      return null;
     } catch {
       return null;
     }
@@ -894,6 +978,13 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const current = entriesRef.current;
       const existing = current.find((item) => item.coordinate === entry.coordinate);
       if (existing) {
+        // An edit link for a collaborative sheet the person could only view before.
+        if (existing.collab && entry.collab?.linkWriteKey && !existing.collab.linkWriteKey && existing.role !== "owner") {
+          const updated: LibraryEntry = { ...existing, collab: { ...existing.collab, linkWriteKey: entry.collab.linkWriteKey, mode: "link" } };
+          replaceEntries(current.map((item) => (item.coordinate === entry.coordinate ? updated : item)));
+          void persistEntry(updated).catch(() => {});
+          return;
+        }
         if (!existing.editKey && entry.editKey) {
           const updated: LibraryEntry = {
             ...existing,
@@ -915,9 +1006,101 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     [persistEntry, replaceEntries],
   );
 
+  // --- collaborative sheets (docs/collaboration.md) ---------------------------------------------------------------
+
+  /** The roster each open collaborative sheet was last read with: incoming versions are checked against it. */
+  const rostersRef = useRef(new Map<string, Roster | null>());
+  /** When each sheet's newest roster was published (seconds): a new one must be later. */
+  const rosterAtRef = useRef(new Map<string, number>());
+
+  const theirVersion = useCallback(
+    (version: Version): TheirVersion => ({
+      root: version.root,
+      author: version.author,
+      eventId: version.event.id,
+      fetchBody: (ref, servers, type) => downloadTabBody(ref, [...servers, ...serversRef.current], undefined, type),
+    }),
+    [],
+  );
+
+  /**
+   * Opens a collaborative sheet: my own version (or, before my first save, the newest one) is the document; every
+   * other writer's version comes along to be merged into it once it is open. Unsaved edits on this device stay on top.
+   */
+  const loadCollaborative = useCallback(
+    async (entry: LibraryEntry, local: ReturnType<typeof loadDocCache>): Promise<LoadedDocument> => {
+      const state = await fetchCollabState(mergeRelays(relays, entry.relayHints ?? []), entry);
+      if (state.lockedOut && !entry.editKey) throw new Error("The owner removed your access to this sheet.");
+      rostersRef.current.set(entry.coordinate, state.roster);
+      rosterAtRef.current.set(entry.coordinate, Math.max(rosterAtRef.current.get(entry.coordinate) ?? 0, state.rosterAt));
+      const mine = myAuthor(entry);
+      const own = state.versions.find((version) => version.author === mine);
+      if (local?.pending || (local && state.versions.length === 0)) {
+        return { doc: local.doc, event: own?.event ?? null, localOnly: state.versions.length === 0, pending: !!local.pending, versions: state.versions.filter((v) => v !== own).map(theirVersion) };
+      }
+      if (state.versions.length === 0) throw new Error("This sheet has no saved data yet.");
+      const base = own ?? [...state.versions].sort((x, y) => y.event.created_at - x.event.created_at)[0];
+      const keys = sheetKeysOf(entry);
+      let doc: SheetDocument;
+      try {
+        doc = await decodeSheetEvent(base.event, keys.viewKeys[base.epoch], entry.title, { servers: serversRef.current, reuse: reuseFor(entry.coordinate) }, true, (bytes) => noteSize(entry.coordinate, bytes));
+      } catch (error) {
+        if (error instanceof BlobUnavailableError || error instanceof SheetTooLargeToOpenError) throw error;
+        throw new Error("Couldn't decrypt this sheet. The access keys may have changed.");
+      }
+      const roster = state.roster;
+      if (roster && entry.collab?.mode !== roster.mode) {
+        replaceEntries(entriesRef.current.map((item) => (item.coordinate === entry.coordinate && item.collab ? { ...item, collab: { ...item.collab, mode: roster.mode } } : item)));
+      }
+      return { doc, event: own?.event ?? null, localOnly: false, pending: false, versions: state.versions.filter((v) => v !== base).map(theirVersion) };
+    },
+    [noteSize, relays, replaceEntries, reuseFor, theirVersion],
+  );
+
+  /** The other writers' versions of a collaborative sheet (for a sheet opened in large-sheet mode). */
+  const collabVersions = useCallback(
+    async (entry: LibraryEntry, except?: string): Promise<TheirVersion[]> => {
+      if (!isCollab(entry)) return [];
+      const state = await fetchCollabState(mergeRelays(relays, entry.relayHints ?? []), entry);
+      rostersRef.current.set(entry.coordinate, state.roster);
+      rosterAtRef.current.set(entry.coordinate, Math.max(rosterAtRef.current.get(entry.coordinate) ?? 0, state.rosterAt));
+      const mine = myAuthor(entry);
+      return state.versions.filter((version) => version.author !== mine && version.author !== except).map(theirVersion);
+    },
+    [relays, theirVersion],
+  );
+
+  /**
+   * An event that arrived on a collaborative sheet's subscription: another writer's version to merge (null for my own,
+   * for rosters, which update the accepted writers, and for anything not accepted).
+   */
+  const readIncoming = useCallback(
+    (entry: LibraryEntry, event: Event): TheirVersion | null => {
+      const keys = sheetKeysOf(entry);
+      if (event.kind === KIND_ROSTER) {
+        const known = rostersRef.current.get(entry.coordinate);
+        const next = currentRoster([event], keys)?.roster;
+        if (next && (!known || next.epoch >= known.epoch)) rostersRef.current.set(entry.coordinate, next);
+        rosterAtRef.current.set(entry.coordinate, Math.max(rosterAtRef.current.get(entry.coordinate) ?? 0, event.created_at));
+        return null;
+      }
+      const version = readVersion(event, keys);
+      if (!version || version.author === myAuthor(entry)) return null;
+      if (!accepted(version, rostersRef.current.get(entry.coordinate) ?? null, keys.anchor)) return null;
+      return theirVersion(version);
+    },
+    [theirVersion],
+  );
+
   const loadDocument = useCallback(
     async (entry: LibraryEntry): Promise<LoadedDocument> => {
       const local = loadDocCache(entry);
+      // Never saved: this device's copy is the only one, so there is nothing to ask the relays for.
+      if (entry.draft) {
+        if (!local) throw new Error("This sheet was never saved, and its copy on this device is gone.");
+        return { doc: local.doc, event: null, localOnly: true, pending: false };
+      }
+      if (isCollab(entry)) return loadCollaborative(entry, local);
       if (local?.pending && Date.now() - local.savedAt < 15_000) {
         return { doc: local.doc, event: null, localOnly: true, pending: true };
       }
@@ -985,7 +1168,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       }
       throw new Error("This sheet has no saved data yet.");
     },
-    [relays, replaceEntries, reuseFor],
+    [loadCollaborative, relays, replaceEntries, reuseFor],
   );
 
   const fetchRemoteDocument = useCallback(
@@ -1018,7 +1201,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const janitorsRef = useRef(new Map<string, BlobJanitor>());
   const cleanUpAfterSave = useCallback(
     async (entry: LibraryEntry, before: BlobHold[], tabIds: string[]) => {
-      if (!entry.editKey) return;
+      // Collaborative sheets keep their old files: another writer's version may still point at them (a tab adopted in a
+      // merge references the blobs of whoever made it), so deleting them could break someone else's sheet.
+      if (!entry.editKey || isCollab(entry)) return;
       let janitor = janitorsRef.current.get(entry.coordinate);
       if (!janitor) {
         janitor = new BlobJanitor();
@@ -1051,7 +1236,8 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const saveDocument = useCallback(
     async (entry: LibraryEntry, document: SheetDocument) => {
-      if (!entry.editKey) throw new Error("You have view-only access to this sheet.");
+      if (!canWrite(entry)) throw new Error("You have view-only access to this sheet.");
+      const writer = isCollab(entry) ? await writerFor(entry, signer) : null;
       let before = holdsOfMemory(reuseFor(entry.coordinate));
       // Opened from this device's copy: which files the published version uses is not known yet. Read them from
       // its root (no download), so the files this save replaces are deleted later instead of staying forever.
@@ -1071,8 +1257,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           sheetId: entry.id,
           document: nextDocument,
           viewKey: entry.viewKey,
-          editKey: entry.editKey,
+          editKey: entry.editKey ?? (writer?.secret as string),
           createdAt,
+          ...(writer ? { collab: { keys: sheetKeysOf(entry), epoch: entry.collab?.epoch ?? 1, secret: writer.secret, attestation: writer.attestation } } : {}),
         });
       } catch (err) {
         replaceEntries(
@@ -1094,6 +1281,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           pending: false,
         });
         void cleanUpAfterSave(entry, before, nextDocument.sheets.map((sheet) => sheet.id)).catch(() => {});
+        const wasDraft = entriesRef.current.find((item) => item.coordinate === entry.coordinate)?.draft ?? entry.draft;
         const next = entriesRef.current.map((item) =>
           item.coordinate === entry.coordinate
             ? {
@@ -1102,10 +1290,22 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
                 updatedAt: now,
                 lastEventAt: event.created_at * 1000,
                 lastEventId: event.id,
+                draft: undefined,
               }
             : item,
         );
         replaceEntries(next);
+        // The first save is when the sheet joins the library on the relays (and so on the user's other devices).
+        // A sheet made here has no roster yet: remembering that spares the first share a wait on the relays.
+        if (wasDraft && isCollab(entry)) rostersRef.current.set(entry.coordinate, null);
+        if (wasDraft) {
+          const saved = next.find((item) => item.coordinate === entry.coordinate);
+          if (saved) {
+            void persistEntry(saved).catch(() => {
+              setError("The sheet is saved, but its library entry didn't reach a relay. It will be retried on the next save.");
+            });
+          }
+        }
         return { event, accepted: result.accepted };
       } catch (err) {
         saveDocCache(entry, nextDocument, {
@@ -1123,7 +1323,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         throw err;
       }
     },
-    [buildEvent, cleanUpAfterSave, publishedHolds, relays, replaceEntries, reuseFor],
+    [buildEvent, cleanUpAfterSave, persistEntry, publishedHolds, relays, replaceEntries, reuseFor],
   );
 
   const updateTitle = useCallback(
@@ -1145,9 +1345,53 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     [persistEntry, replaceEntries],
   );
 
+  /**
+   * Every file a sheet keeps on storage servers: what its latest version points at (including the chunk lists of
+   * very large tabs, which sit in index files), what this device remembers, and replaced files still waiting to be
+   * cleaned up after a save.
+   */
+  const storedFilesOf = useCallback(
+    async (entry: LibraryEntry): Promise<BlobHold[]> => {
+      const holds = new Map<string, BlobHold>();
+      const add = (list: BlobHold[]) => {
+        for (const hold of list) {
+          const known = holds.get(hold.x);
+          holds.set(hold.x, { x: hold.x, servers: [...new Set([...(known?.servers ?? []), ...hold.servers])] });
+        }
+      };
+      add(holdsOfMemory(reuseFor(entry.coordinate)));
+      add(loadPendingDeletes(entry.coordinate));
+      try {
+        const event = await fetchLatestEvent(relays, { kinds: [KIND_SHEET], authors: [entry.editPubkey], "#d": [entry.id], limit: 1 }, 5000);
+        const parsed: unknown = event ? JSON.parse(decryptWithSecret(event.content, entry.viewKey)) : null;
+        if (isSheetRootV2(parsed)) {
+          add(holdsOfRoot(parsed));
+          const fetchBody = (ref: Parameters<typeof downloadTabBody>[0], servers: string[], type?: number) =>
+            downloadTabBody(ref, [...servers, ...serversRef.current], undefined, type);
+          for (const tab of parsed.tabs) {
+            if (!tab.chunks || Array.isArray(tab.chunks)) continue;
+            const chunks = await resolveChunks(tab, parsed.servers, fetchBody).catch(() => []);
+            add((chunks ?? []).map((chunk) => ({ x: chunk.ref.x, servers: [...parsed.servers] })));
+          }
+        }
+      } catch {
+        // Unreadable or unreachable: the files this device knows of are still deleted.
+      }
+      return [...holds.values()];
+    },
+    [relays, reuseFor],
+  );
+
   const deleteSheet = useCallback(
     async (entry: LibraryEntry) => {
+      // Never saved: nothing exists outside this device.
+      if (entry.draft) {
+        removeDocCache(entry);
+        replaceEntries(entriesRef.current.filter((item) => item.coordinate !== entry.coordinate));
+        return;
+      }
       if (entry.role === "owner" && entry.editKey) {
+        const files = await storedFilesOf(entry);
         try {
           const deletion = buildSheetDeletionEvent({
             sheetId: entry.id,
@@ -1158,7 +1402,16 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         } catch {
           // Local removal still happens; relays may keep old ciphertext.
         }
+        if (files.length > 0) {
+          // Files are deleted by the key that uploaded them. The sheet's own key signs without a prompt; files the
+          // account uploaded need the account's signer (one approval per batch of files).
+          const byEditKey = await deleteBlobs(files, { signer: editKeySigner(entry.editKey) }).catch(() => ({ deleted: 0, failed: files.length }));
+          if (byEditKey.failed > 0 && signer) await deleteBlobs(files, { signer }).catch(() => undefined);
+        }
+        savePendingDeletes(entry.coordinate, []);
+        reuseRef.current.delete(entry.coordinate);
       }
+      removeDocCache(entry);
       const next = entriesRef.current.filter((item) => item.coordinate !== entry.coordinate);
       replaceEntries(next);
       if (entry.source !== "grant") {
@@ -1172,11 +1425,218 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         saveHiddenCoordinates(pubkey, Array.from(new Set([...currentHidden, entry.coordinate])));
       }
     },
-    [persistEntry, pubkey, relays, replaceEntries],
+    [persistEntry, pubkey, relays, replaceEntries, signer, storedFilesOf],
+  );
+
+  // --- live collaboration (docs/collaboration.md, "Live events") ------------------------------------------------------
+
+  const openLive = useCallback(
+    (entry: LibraryEntry, onMessage: (message: LiveMessage) => void) => {
+      const keys = sheetKeysOf(entry);
+      const epoch = entry.collab?.epoch ?? 1;
+      const viewKey = keys.viewKeys[epoch];
+      const where = mergeRelays(relays, entry.relayHints ?? []);
+      const mine = myAuthor(entry);
+      const stop = subscribeLive(where, roomOf(viewKey), (event) => {
+        if (event.pubkey === mine) return;
+        const message = readLiveEvent(event, keys, epoch, rostersRef.current.get(entry.coordinate) ?? null);
+        if (message) onMessage(message);
+      });
+      // Writing live needs my writer identity (an attestation the first time: one signer prompt, as for saving).
+      const writer = canWrite(entry) ? writerFor(entry, signer).catch(() => null) : Promise.resolve(null);
+      return {
+        send: (payload: Omit<LivePayload, "v" | "att">) => {
+          void writer.then((identity) => {
+            if (!identity) return;
+            const event = buildLiveEvent({ viewKey, secret: identity.secret, payload: { ...payload, v: 1, ...(identity.attestation ? { att: identity.attestation } : {}) } });
+            if (event) sendQuietly(event, where);
+          });
+        },
+        close: stop,
+      };
+    },
+    [relays, signer],
+  );
+
+  // --- sharing a collaborative sheet (docs/collaboration.md) ---------------------------------------------------------
+
+  const ownerOnly = (entry: LibraryEntry) => {
+    if (!signer || !pubkey) throw new Error("Please sign in first.");
+    if (entry.role !== "owner" || !entry.editKey || !entry.collab) throw new Error("Only the owner can manage access.");
+    if (entry.draft) throw new Error("Save the sheet first, then share it.");
+    return { signer, pubkey, editKey: entry.editKey, collab: entry.collab };
+  };
+
+  /** The roster as last published, or the one a sheet has before it is first shared (only the owner writes). */
+  const rosterOf = useCallback(
+    async (entry: LibraryEntry): Promise<Roster> => {
+      const fresh = () => ({ v: 1 as const, epoch: entry.collab?.epoch ?? 1, mode: entry.collab?.mode ?? ("invited" as const), members: [] });
+      // Known from opening the sheet (and kept current by its subscription): no wait on the relays.
+      if (rostersRef.current.has(entry.coordinate)) return rostersRef.current.get(entry.coordinate) ?? fresh();
+      const state = await fetchCollabState(mergeRelays(relays, entry.relayHints ?? []), entry, 5000);
+      rosterAtRef.current.set(entry.coordinate, Math.max(rosterAtRef.current.get(entry.coordinate) ?? 0, state.rosterAt));
+      return state.roster ?? fresh();
+    },
+    [relays],
+  );
+
+  const publishRoster = useCallback(
+    async (entry: LibraryEntry, roster: Roster) => {
+      // Strictly after the roster it replaces: relays keep one per sheet, and a tie may go to the older one.
+      const createdAt = Math.max(Math.floor(Date.now() / 1000), (rosterAtRef.current.get(entry.coordinate) ?? 0) + 1);
+      const event = buildRosterEvent({ keys: sheetKeysOf(entry), roster, anchorSecret: entry.editKey as string, createdAt });
+      await publishEvent(event, mergeRelays(relays, entry.relayHints ?? []));
+      rostersRef.current.set(entry.coordinate, roster);
+      rosterAtRef.current.set(entry.coordinate, createdAt);
+    },
+    [relays],
+  );
+
+  /** Seals the sheet's keys (or, `revoked`, the news that access ended) to one person, on the relays they read. */
+  const sendInvitation = useCallback(
+    async (entry: LibraryEntry, to: string, role: "editor" | "viewer", revoked = false) => {
+      if (!signer || !pubkey || !entry.collab) throw new Error("Please sign in first.");
+      const invitation: Invitation = {
+        sheetId: entry.id,
+        anchor: entry.editPubkey,
+        viewKeys: revoked ? {} : Object.fromEntries(Object.entries(entry.collab.viewKeys).map(([epoch, key]) => [Number(epoch), key])),
+        epoch: entry.collab.epoch,
+        role,
+        title: revoked ? "" : entry.title,
+        ownerPubkey: pubkey,
+        ownerName: entry.ownerName,
+        relays: entry.relayHints,
+        color: entry.color,
+        ...(revoked ? { revoked: true } : {}),
+      };
+      const wrap = await wrapInvitation(signer, to, invitation);
+      await publishEvent(wrap, mergeRelays(relays, entry.relayHints ?? []));
+      // Also to the relays they read (NIP-65), without making the owner wait for that lookup.
+      void fetchUserRelays(relays, to)
+        .then((inbox) => {
+          const extra = inbox.filter((url) => !relays.includes(url));
+          return extra.length ? publishEvent(wrap, extra) : undefined;
+        })
+        .catch(() => undefined);
+    },
+    [pubkey, relays, signer],
+  );
+
+  const updateEntry = useCallback(
+    async (next: LibraryEntry) => {
+      replaceEntries(entriesRef.current.map((item) => (item.coordinate === next.coordinate ? next : item)));
+      await persistEntry(next);
+    },
+    [persistEntry, replaceEntries],
+  );
+
+  /**
+   * The owner's version with every other writer's last edits merged in, as a document (null when the sheet is too big
+   * to merge in memory; then the owner's version is kept as it is).
+   */
+  const mergedOwnerDocument = useCallback(
+    async (entry: LibraryEntry, own: Version, others: Version[]): Promise<SheetDocument | null> => {
+      try {
+        assertOpenable(own.root);
+      } catch {
+        return null;
+      }
+      const fetchBody = (ref: Parameters<typeof downloadTabBody>[0], servers: string[], type?: number) => downloadTabBody(ref, [...servers, ...serversRef.current], undefined, type);
+      const store = BigSheetStore.fromDocument(normalizeWorkbook(await parseRootV2(own.root, fetchBody), entry.title));
+      await store.open();
+      for (const version of others) await mergeVersion(store, theirVersion(version));
+      return store.toDocument();
+    },
+    [theirVersion],
+  );
+
+  /**
+   * A new epoch: a fresh view key, so whoever is removed (and every old link) can read nothing written from now on.
+   * Everyone's last edits are merged into the owner's version first, which is then stored under the new key; the
+   * roster moves to the new epoch; the people who stay get the new key; the removed are told their access ended.
+   */
+  const rotateKeys = useCallback(
+    async (entry: LibraryEntry, removed: string[]): Promise<LibraryEntry> => {
+      const { editKey, collab } = ownerOnly(entry);
+      const where = mergeRelays(relays, entry.relayHints ?? []);
+      const state = await fetchCollabState(where, entry);
+      rosterAtRef.current.set(entry.coordinate, Math.max(rosterAtRef.current.get(entry.coordinate) ?? 0, state.rosterAt));
+      const before = state.roster ?? { v: 1 as const, epoch: collab.epoch, mode: collab.mode ?? "invited", members: [] };
+      const epoch = Math.max(before.epoch, collab.epoch) + 1;
+      const viewKey = generateDocKeys().viewKey;
+      const linkWriteKey = before.mode === "link" ? newAuthorKey() : undefined;
+      const next: LibraryEntry = {
+        ...entry,
+        viewKey,
+        collab: { ...collab, epoch, viewKeys: { ...collab.viewKeys, [epoch]: viewKey }, mode: before.mode, linkWriteKey },
+        sharedWith: entry.sharedWith.filter((person) => !removed.includes(person.pubkey)),
+      };
+      const nextKeys = sheetKeysOf(next);
+      const own = state.versions.find((version) => version.author === entry.editPubkey);
+      if (own) {
+        const others = state.versions.filter((version) => version !== own);
+        const merged = others.length > 0 ? await mergedOwnerDocument(entry, own, others) : null;
+        const event = merged
+          ? await buildEvent(next.coordinate, { sheetId: entry.id, document: merged, viewKey, editKey, collab: { keys: nextKeys, epoch, secret: editKey } })
+          : buildVersionEvent({ keys: nextKeys, epoch, root: own.root, secret: editKey });
+        await publishEvent(event, where);
+        next.lastEventAt = event.created_at * 1000;
+        next.lastEventId = event.id;
+      }
+      const roster: Roster = {
+        ...before,
+        epoch,
+        members: before.members.filter((member) => !removed.includes(member.pubkey)),
+        ...(linkWriteKey ? { linkWriter: publicKeyOf(linkWriteKey) } : {}),
+      };
+      await publishRoster(next, roster);
+      await Promise.all([
+        ...roster.members.map((member) => sendInvitation(next, member.pubkey, member.role)),
+        ...removed.map((person) => sendInvitation(next, person, "viewer", true)),
+      ]);
+      await updateEntry(next);
+      return next;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [buildEvent, mergedOwnerDocument, publishRoster, relays, sendInvitation, updateEntry],
+  );
+
+  /** Invites someone (or changes their role): the roster lists them, and an invitation brings them the keys. */
+  const resetLinks = useCallback((entry: LibraryEntry) => rotateKeys(entry, []), [rotateKeys]);
+
+  const shareCollaborative = useCallback(
+    async (entry: LibraryEntry, collaborator: Collaborator, role: "viewer" | "editor") => {
+      ownerOnly(entry);
+      const roster = await rosterOf(entry);
+      await publishRoster(entry, { ...roster, members: [...roster.members.filter((m) => m.pubkey !== collaborator.pubkey), { pubkey: collaborator.pubkey, role }] });
+      await sendInvitation(entry, collaborator.pubkey, role);
+      await updateEntry({
+        ...entry,
+        sharedWith: [...entry.sharedWith.filter((person) => person.pubkey !== collaborator.pubkey), { ...collaborator, role, grantedAt: Date.now() }],
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [publishRoster, rosterOf, sendInvitation, updateEntry],
+  );
+
+  /** Turns editing by link on or off. Turning it on (or resetting it) makes a new edit link; old ones stop working. */
+  const setLinkEditing = useCallback(
+    async (entry: LibraryEntry, on: boolean) => {
+      const { collab } = ownerOnly(entry);
+      const roster = await rosterOf(entry);
+      const linkWriteKey = on ? newAuthorKey() : undefined;
+      await publishRoster(entry, { ...roster, mode: on ? "link" : "invited", ...(linkWriteKey ? { linkWriter: publicKeyOf(linkWriteKey) } : { linkWriter: undefined }) });
+      const next: LibraryEntry = { ...entry, collab: { ...collab, mode: on ? "link" : "invited", linkWriteKey } };
+      await updateEntry(next);
+      return next;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [publishRoster, rosterOf, updateEntry],
   );
 
   const shareSheet = useCallback(
     async (entry: LibraryEntry, collaborator: Collaborator, role: "viewer" | "editor") => {
+      if (isCollab(entry)) return shareCollaborative(entry, collaborator, role);
       if (!signer || !pubkey) throw new Error("Please sign in first.");
       if (entry.role !== "owner") throw new Error("Only the owner can manage access.");
       const now = Date.now();
@@ -1204,10 +1664,6 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         tags: [
           ["d", `${entry.id}:${collaborator.pubkey}`],
           ["p", collaborator.pubkey],
-          ["a", entry.coordinate],
-          ["t", "sheet-grant"],
-          ["client", CLIENT_TAG],
-          ["encrypted", "nip44"],
         ],
         content,
       });
@@ -1231,11 +1687,16 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       replaceEntries(next);
       await persistEntry(updated);
     },
-    [persistEntry, pubkey, relays, replaceEntries, signer],
+    [persistEntry, pubkey, relays, replaceEntries, signer, shareCollaborative],
   );
 
   const revokeAccess = useCallback(
     async (entry: LibraryEntry, targetPubkey: string) => {
+      // Removing someone from a collaborative sheet moves it to a new key they do not get.
+      if (isCollab(entry)) {
+        await rotateKeys(entry, [targetPubkey]);
+        return;
+      }
       if (!signer || !pubkey) throw new Error("Please sign in first.");
       if (entry.role !== "owner") throw new Error("Only the owner can manage access.");
       const recipientRelays = await fetchUserRelays(relays, targetPubkey).catch(() => []);
@@ -1278,11 +1739,6 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         tags: [
           ["d", dTag],
           ["p", targetPubkey],
-          ["a", entry.coordinate],
-          ["t", "sheet-grant"],
-          ["revoked", "1"],
-          ["client", CLIENT_TAG],
-          ["encrypted", "nip44"],
         ],
         content,
       });
@@ -1298,12 +1754,67 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       replaceEntries(next);
       await persistEntry(updated);
     },
-    [persistEntry, pubkey, relays, replaceEntries, signer],
+    [persistEntry, pubkey, relays, replaceEntries, signer, rotateKeys],
+  );
+
+  /**
+   * Turns a sheet from before collaboration (one shared edit key) into a collaborative one. It gets fresh keys and a
+   * new address, so whoever held the old shared edit key or an old link is cut off; its content moves over without
+   * re-uploading a chunk (each chunk has its own key; only the small root is new). The old sheet is deleted, and the
+   * people it was shared with are invited again with the same roles. Returns the new entry (the old one is gone).
+   */
+  const enableCollaboration = useCallback(
+    async (entry: LibraryEntry): Promise<LibraryEntry> => {
+      if (!signer || !pubkey) throw new Error("Please sign in first.");
+      if (entry.role !== "owner" || !entry.editKey) throw new Error("Only the owner can turn on collaboration.");
+      if (entry.collab) return entry;
+      const { doc } = await loadDocument(entry);
+      const keys = generateDocKeys();
+      const coordinate = coordinateFor(keys.editPubkey, entry.id);
+      reuseRef.current.set(coordinate, reuseFor(entry.coordinate));
+      let next: LibraryEntry = {
+        ...entry,
+        coordinate,
+        editPubkey: keys.editPubkey,
+        editKey: keys.editKey,
+        viewKey: keys.viewKey,
+        collab: { epoch: 1, viewKeys: { "1": keys.viewKey } },
+        sharedWith: [],
+        lastEventAt: undefined,
+        lastEventId: undefined,
+      };
+      replaceEntries([next, ...entriesRef.current.filter((item) => item.coordinate !== entry.coordinate)]);
+      await saveDocument(next, doc);
+      next = entriesRef.current.find((item) => item.coordinate === coordinate) ?? next;
+      await persistEntry(next);
+      // The people it was shared with: their old grant is withdrawn, and they are invited to the new sheet.
+      for (const person of entry.sharedWith) {
+        await revokeAccess(entry, person.pubkey).catch(() => undefined);
+      }
+      for (const person of entry.sharedWith) {
+        await shareCollaborative(next, person, person.role);
+        next = entriesRef.current.find((item) => item.coordinate === coordinate) ?? next;
+      }
+      // The old sheet goes: its event is deleted and its library entry tombstoned.
+      try {
+        await publishEvent(buildSheetDeletionEvent({ sheetId: entry.id, editKey: entry.editKey, eventId: entry.lastEventId }), relays);
+      } catch {
+        // Relays may keep old ciphertext; nobody can write it any more without the old key's holders.
+      }
+      await persistEntry(entry, true).catch(() => undefined);
+      removeDocCache(entry);
+      replaceEntries(entriesRef.current.filter((item) => item.coordinate !== entry.coordinate));
+      return next;
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [loadDocument, persistEntry, pubkey, relays, replaceEntries, reuseFor, revokeAccess, saveDocument, shareCollaborative, signer],
   );
 
   const subscribeToEntry = useCallback(
     (entry: LibraryEntry, onEvent: (event: Event) => void) =>
-      subscribeSheet(mergeRelays(relays, entry.relayHints ?? []), entry.editPubkey, entry.id, onEvent),
+      isCollab(entry)
+        ? subscribeCollab(mergeRelays(relays, entry.relayHints ?? []), entry.editPubkey, entry.id, onEvent)
+        : subscribeSheet(mergeRelays(relays, entry.relayHints ?? []), entry.editPubkey, entry.id, onEvent),
     [relays],
   );
 
@@ -1315,9 +1826,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         identifier: entry.id,
         relays: entry.relayHints?.slice(0, 3) ?? relays.slice(0, 3),
       });
-      const keys: Record<string, string> = { viewKey: entry.viewKey };
-      if (mode === "edit" && entry.editKey) keys.editKey = entry.editKey;
-      return `${window.location.origin}/s/${naddr}${SHARE_HASH_PREFIX}${encodeNKeys(keys)}`;
+      // A collaborative sheet's links never carry the anchor key (that is the owner's alone): see linkKeys.
+      const keys: Record<string, string> = isCollab(entry) ? linkKeys(entry, mode) : { viewKey: entry.viewKey };
+      if (!isCollab(entry) && mode === "edit" && entry.editKey) keys.editKey = entry.editKey;
+      return `${publicOrigin()}/s/${naddr}${SHARE_HASH_PREFIX}${encodeNKeys(keys)}`;
     },
     [relays],
   );
@@ -1344,7 +1856,13 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       deleteSheet,
       shareSheet,
       revokeAccess,
+      setLinkEditing,
+      resetLinks,
+      enableCollaboration,
       subscribeToEntry,
+      collabVersions,
+      readIncoming,
+      openLive,
       buildShareLink,
       blossomServers,
       refreshBlossomServers: fetchServers,
@@ -1373,7 +1891,13 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       deleteSheet,
       shareSheet,
       revokeAccess,
+      setLinkEditing,
+      resetLinks,
+      enableCollaboration,
       subscribeToEntry,
+      collabVersions,
+      readIncoming,
+      openLive,
       buildShareLink,
       blossomServers,
       fetchServers,

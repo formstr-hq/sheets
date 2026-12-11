@@ -44,6 +44,27 @@ export interface LibraryEntry {
   source?: "owned" | "grant" | "link";
   /** Bytes the sheet takes in storage (encrypted root plus its Blossom blobs), as last seen. */
   storedBytes?: number;
+  /**
+   * Made on this device and never saved: nothing about it is on relays or storage servers yet. The first save
+   * uploads it and publishes its library entry; deleting it before then leaves no trace anywhere.
+   */
+  draft?: boolean;
+  /**
+   * A collaborative (multi-writer) sheet: everyone writes their own version, merged cell by cell
+   * (docs/collaboration.md). Absent on sheets from before collaboration, which keep one shared edit key.
+   */
+  collab?: CollabKeys;
+}
+
+export interface CollabKeys {
+  /** The current epoch; `viewKey` is its key. */
+  epoch: number;
+  /** View keys by epoch (older ones still open versions written before a key change). */
+  viewKeys: Record<string, string>;
+  /** Holds the edit link's write key: may write when the owner allows link writers. */
+  linkWriteKey?: string;
+  /** The sharing mode as last seen in the roster. */
+  mode?: "invited" | "link";
 }
 
 export interface SheetIndexPayload {
@@ -103,6 +124,8 @@ export interface LoadedDocument {
   event: Event | null;
   localOnly: boolean;
   pending: boolean;
+  /** Collaborative sheets: the other writers' versions, to merge into `doc` once it is open. */
+  versions?: import("./collab/merge").TheirVersion[];
 }
 
 export interface SheetTemplate {
@@ -113,4 +136,4 @@ export interface SheetTemplate {
   build: (title: string) => WorkbookDocument;
 }
 
-export type SaveState = "idle" | "unsaved" | "saving" | "saved" | "offline" | "readonly";
+export type SaveState = "idle" | "draft" | "unsaved" | "saving" | "saved" | "offline" | "readonly";

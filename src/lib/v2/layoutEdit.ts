@@ -63,6 +63,9 @@ export function editLayout(layout: TabLayout, edit: StructEdit): TabLayout {
   if (layout.frozen) out.frozen = layout.frozen;
   if (layout.tombs) out.tombs = layout.tombs;
   if (layout.zoom) out.zoom = layout.zoom;
+  // Collaboration records are by id: positions moving does not change them.
+  if (layout.seq) out.seq = layout.seq;
+  if (layout.lt) out.lt = layout.lt;
 
   const merges = (layout.merges ?? []).flatMap((m) => {
     const span = row ? moveSpan(m.r, m.r + m.rs - 1, edit) : moveSpan(m.c, m.c + m.cs - 1, edit);

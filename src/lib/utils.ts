@@ -1,4 +1,5 @@
 import { nip19 } from "nostr-tools";
+import { saveFile } from "./platform";
 
 export function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
@@ -147,16 +148,8 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-export function downloadText(filename: string, text: string, type = "text/plain"): void {
-  const blob = new Blob([text], { type: `${type};charset=utf-8` });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+export function downloadText(filename: string, text: string, type = "text/plain"): Promise<void> {
+  return saveFile(filename, new Blob([text], { type: `${type};charset=utf-8` }));
 }
 
 export function fileSafeName(name: string): string {

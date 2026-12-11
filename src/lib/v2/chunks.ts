@@ -72,6 +72,8 @@ export interface PlannedChunk {
   hash: string;
   /** Set when an identical chunk is already stored, so it need not be uploaded. */
   reuse?: ChunkMemory;
+  /** The ids of the chunk's rows (recorded in the manifest so a merge can read row order without downloading). */
+  runs?: RowRun[];
 }
 
 export interface RowGroup {
@@ -283,6 +285,7 @@ export async function planTab(
       size: item.frame.length,
       hash: item.hash,
       reuse: reusable,
+      runs: sliceRuns(padRuns(ids.rows, lastEnd), rowStart, Math.max(rowStart, end)),
     };
   });
 }
@@ -301,7 +304,7 @@ export function lowerBound2(prefix: Float64Array, target: number, lo: number, hi
 
 /** The planned chunk as a manifest entry, once its blob exists. */
 export function chunkEntry(chunk: PlannedChunk, ref: BlobRef): ChunkEntry {
-  return { id: chunk.id, ref, rowStart: chunk.rowStart, rowCount: chunk.rowCount };
+  return { id: chunk.id, ref, rowStart: chunk.rowStart, rowCount: chunk.rowCount, ...(chunk.runs ? { runs: chunk.runs } : {}) };
 }
 
 /** A chunk body as stored: id chunks have `rows`, older ones do not. */

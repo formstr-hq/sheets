@@ -48,6 +48,13 @@ import { BigSheetToolbar, shiftDecimals, type StylePatch } from "./BigSheetToolb
 import { useLibrary } from "../providers/LibraryProvider";
 import { useToast } from "../providers/ToastProvider";
 import { cx } from "../lib/utils";
+import { mergeVersion, type TheirVersion } from "../lib/collab/merge";
+import { applyLiveOps, MAX_LIVE_BYTES, opsFor, type LiveOp } from "../lib/collab/live";
+import { positionLookup } from "../lib/collab/order";
+import type { LocalChange } from "../lib/v2/bigSheet";
+import { padCols } from "../lib/workbook/ids";
+import type { RemoteCursor } from "@formstr/sheets-grid";
+import { canWrite } from "../lib/collab/sheetCollab";
 
 export type BigStatus = "loading" | "saving" | "unsaved" | "saved";
 
@@ -115,6 +122,24 @@ function applyLayout(grid: Grid, store: BigSheetStore, tab: number): void {
 }
 
 /** The store's tab as the grid reads it. */
+/** A steady colour per collaborator (by their author key). */
+function peerColor(author: string): string {
+  const palette = ["#e5484d", "#0090ff", "#30a46c", "#f76b15", "#8e4ec6", "#d6409f", "#12a594", "#ffb224"];
+  let hash = 0;
+  for (let i = 0; i < author.length; i++) hash = (hash * 31 + author.charCodeAt(i)) >>> 0;
+  return palette[hash % palette.length];
+}
+
+/** The id of the row at a position (rows past the stored ones have none yet). */
+function idAt(runs: readonly [string, number, number][], index: number): string | undefined {
+  let at = 0;
+  for (const [tag, start, length] of runs) {
+    if (index < at + length) return `${tag}.${start + index - at}`;
+    at += length;
+  }
+  return undefined;
+}
+
 function tabData(store: BigSheetStore, tab: number): GridData {
   return {
     get rowCount() {
@@ -159,10 +184,16 @@ export function BigSheetView({
   document,
   host,
   onStatus,
+  incoming,
 }: {
   entry: LibraryEntry;
   root?: SheetRootV2;
   document?: WorkbookDocument;
+  /**
+   * Collaborative sheets: other writers' versions to merge in (docs/collaboration.md). The list may grow while the
+   * sheet is open (as versions arrive); each is merged once.
+   */
+  incoming?: TheirVersion[];
   /** A big sheet reports what it is doing (downloading rows, saving, waiting to be saved) so the page can show it. */
   onStatus?: (status: BigStatus) => void;
   /** The editor around a small sheet: it owns saving, so the grid reports to it (and asks it to save). */
@@ -171,6 +202,10 @@ export function BigSheetView({
     onDirtyChange: (dirty: boolean) => void;
     save: () => Promise<void>;
     saving: boolean;
+    /** The sheet was never saved (a draft): Save stays available even before anything is edited. */
+    unsaved?: boolean;
+    /** Another writer's version was merged in (the title may have changed). */
+    onMerged?: () => void;
   };
 }) {
   const library = useLibrary();
@@ -215,6 +250,8 @@ export function BigSheetView({
   const [calculating, setCalculating] = useState<string | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<Grid | null>(null);
+  /** Focused inside a tap so a phone opens its keyboard; the cell editor takes the focus over once it renders. */
+  const keyboardRef = useRef<HTMLInputElement>(null);
   /** Set by Escape so the blur that follows the input unmounting does not save the edit. */
   const cancelled = useRef(false);
   /** The cells of the last copy, so pasting them keeps formulas and formats. */
@@ -223,7 +260,7 @@ export function BigSheetView({
   const refBase = useRef<string | null>(null);
   /** How far the cell editor's text is scrolled sideways (the colour layer follows it). */
   const [editScroll, setEditScroll] = useState(0);
-  const canEdit = BIG_SHEET_EDITING && !!entry.editKey;
+  const canEdit = BIG_SHEET_EDITING && canWrite(entry);
   // The grid's callbacks are created once, so they read the latest state through these refs.
   const live = useRef({ canEdit, editing, painting, tab });
   live.current = { canEdit, editing, painting, tab };
@@ -350,6 +387,8 @@ export function BigSheetView({
         if (!live.current.canEdit || !store.isLoaded(live.current.tab, cell.row)) return;
         const existing = store.cell(live.current.tab, cell.row, cell.col);
         const initial = text ?? (existing?.formula ? `=${existing.formula.replace(/^=/, "")}` : shown(existing));
+        // iOS opens the keyboard only for a focus made during the tap itself, not the editor's autoFocus a render later.
+        if (text === undefined && window.matchMedia("(pointer: coarse)").matches) keyboardRef.current?.focus({ preventScroll: true });
         cancelled.current = false;
         setEditing({ row: cell.row, col: cell.col, text: initial });
       },
@@ -377,6 +416,7 @@ export function BigSheetView({
       },
       onContextMenu: (info) => setMenu({ x: info.x, y: info.y }),
       images: () => store.tabs[live.current.tab]?.layout.images ?? [],
+      remoteCursors: () => remoteCursorsRef.current(),
       onImageChange: (id, change) => {
         if (!live.current.canEdit) return;
         const tabNo = live.current.tab;
@@ -490,6 +530,178 @@ export function BigSheetView({
     // The tab is read through `live`; switching tabs calls setData below, not a rebuild.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, store]);
+
+  // --- live collaboration (docs/collaboration.md, "Live events") ------------------------------------------------
+  // Local changes go out in small batches as they happen; other people's arrive and are applied with the merge rule;
+  // everyone's selected cell is shown. Anything missed live comes with the sender's next save.
+  const [peers, setPeers] = useState(new Map<string, { person: string; tab: string; row?: string; col?: string; at: number }>());
+  const peersRef = useRef(peers);
+  peersRef.current = peers;
+  const liveRef = useRef<{ send: (payload: { ops?: LiveOp[]; presence?: { tab: string; row?: string; col?: string }; meta?: boolean }) => void } | null>(null);
+  const saveSoonRef = useRef<() => void>(() => {});
+  const peerName = (person: string): string => {
+    if (person === "link") return "Guest";
+    const pubkey = person === "owner" ? entry.ownerPubkey : person;
+    const profile = pubkey ? profiles.profileFor(pubkey) : undefined;
+    return profile?.displayName || profile?.name || (pubkey ? shortNpub(pubkey) : "Someone");
+  };
+  const remoteCursorsRef = useRef<() => RemoteCursor[]>(() => []);
+  remoteCursorsRef.current = () => {
+    const tabId = store.tabRoot(live.current.tab)?.id;
+    if (!tabId || peersRef.current.size === 0) return [];
+    const rowAt = positionLookup(store.rowRuns(live.current.tab));
+    const cols = padCols(store.tabs[live.current.tab].colIds, store.tabs[live.current.tab].cols);
+    const out: RemoteCursor[] = [];
+    for (const [author, peer] of peersRef.current) {
+      if (peer.tab !== tabId || !peer.row || !peer.col) continue;
+      const row = rowAt(peer.row);
+      const col = cols.indexOf(peer.col);
+      if (row >= 0 && col >= 0) out.push({ row, col, color: peerColor(author), label: peerName(peer.person) });
+    }
+    return out;
+  };
+
+  useEffect(() => {
+    if (!ready || !entry.collab) return;
+    const channel = library.openLive(entry, (message) => {
+      const { payload } = message;
+      if (payload.presence) {
+        void profiles.ensureProfiles([message.person].filter((p) => /^[0-9a-f]{64}$/.test(p)));
+        setPeers((prev) => new Map(prev).set(message.author, { person: message.person, ...payload.presence!, at: Date.now() }));
+      }
+      if (payload.ops?.length) {
+        const ops = payload.ops;
+        const job = refreshQueue.current.then(async () => {
+          const outcome = await applyLiveOps(store, ops);
+          if (outcome.structure.length > 0) index.forget();
+          const areas: ChangedRect[] = outcome.cells.map((cell) => pointRect(cell));
+          for (const moved of outcome.structure) {
+            const info = store.tabs[moved];
+            areas.push({ tab: moved, r1: 0, c1: 0, r2: Math.max(0, info.rows - 1), c2: Math.max(0, info.cols - 1) });
+          }
+          if (areas.length > 0) await refreshDependents(store, index, areas, undefined, true);
+          if (gridRef.current && (outcome.structure.length || outcome.layout.length)) applyLayout(gridRef.current, store, live.current.tab);
+          setVersion((n) => n + 1);
+        });
+        refreshQueue.current = job.catch(() => {});
+      }
+    });
+    liveRef.current = channel;
+
+    let buffer: LocalChange[] = [];
+    let timer = 0;
+    const flush = () => {
+      timer = 0;
+      const batch = buffer;
+      buffer = [];
+      const { ops, meta } = opsFor(store, batch);
+      // Split into events small enough for relays; what does not fit even alone waits for the next save.
+      let part: LiveOp[] = [];
+      let size = 0;
+      let tooBig = false;
+      for (const op of ops) {
+        const bytes = JSON.stringify(op).length;
+        if (bytes > MAX_LIVE_BYTES - 2_000) {
+          tooBig = true;
+          continue;
+        }
+        if (size + bytes > MAX_LIVE_BYTES - 2_000 && part.length) {
+          channel.send({ ops: part });
+          part = [];
+          size = 0;
+        }
+        part.push(op);
+        size += bytes;
+      }
+      if (part.length) channel.send({ ops: part });
+      if (ops.some((op) => op.k === "axis")) store.forgetStructuralUndo();
+      if (meta || tooBig) saveSoonRef.current();
+    };
+    store.onLocalChange = (change) => {
+      buffer.push(change);
+      if (!timer) timer = window.setTimeout(flush, 150);
+    };
+    // Cursors of people who went quiet disappear; mine is repeated so newcomers see it.
+    const sweep = window.setInterval(() => {
+      setPeers((prev) => {
+        const next = new Map([...prev].filter(([, peer]) => Date.now() - peer.at < 45_000));
+        return next.size === prev.size ? prev : next;
+      });
+    }, 5_000);
+    const heartbeat = window.setInterval(() => sendPresenceRef.current(), 20_000);
+    return () => {
+      channel.close();
+      liveRef.current = null;
+      store.onLocalChange = undefined;
+      if (timer) window.clearTimeout(timer);
+      window.clearInterval(sweep);
+      window.clearInterval(heartbeat);
+      setPeers(new Map());
+    };
+    // One channel per opened sheet and key epoch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, store, entry.coordinate, entry.viewKey]);
+
+  const sendPresenceRef = useRef<() => void>(() => {});
+  sendPresenceRef.current = () => {
+    const channel = liveRef.current;
+    const tabId = store.tabRoot(tab)?.id;
+    if (!channel || !tabId || !canEdit) return;
+    const at = selection?.active;
+    const runs = store.rowRuns(tab);
+    const rowId = at ? idAt(runs, at.row) : undefined;
+    const colId = at ? padCols(store.tabs[tab].colIds, store.tabs[tab].cols)[at.col] : undefined;
+    channel.send({ presence: { tab: tabId, ...(rowId ? { row: rowId } : {}), ...(colId ? { col: colId } : {}) } });
+  };
+  useEffect(() => {
+    const timer = window.setTimeout(() => sendPresenceRef.current(), 250);
+    return () => window.clearTimeout(timer);
+  }, [selection?.active?.row, selection?.active?.col, tab]);
+  useEffect(() => {
+    gridRef.current?.schedule();
+  }, [peers]);
+
+  // --- other writers' versions (docs/collaboration.md) ----------------------------------------------------------
+  // Merged one at a time, after any formula work still running. Only the formulas that read merged cells (and those of
+  // tabs whose rows or columns moved) are recalculated. What changes is an ordinary edit: autosave puts it in my version.
+  const mergedIds = useRef(new Set<string>());
+  useEffect(() => {
+    if (!ready || !incoming?.length) return;
+    const fresh = incoming.filter((version) => !mergedIds.current.has(version.eventId));
+    if (fresh.length === 0) return;
+    for (const version of fresh) mergedIds.current.add(version.eventId);
+    const job = refreshQueue.current.then(async () => {
+      for (const version of fresh) {
+        try {
+          const openId = store.tabRoot(live.current.tab)?.id;
+          const outcome = await mergeVersion(store, version);
+          if (!outcome.changed) continue;
+          if (outcome.tabs || outcome.structure.length > 0) index.forget();
+          const areas: ChangedRect[] = outcome.cells.map((cell) => pointRect(cell));
+          for (const moved of outcome.structure) {
+            const info = store.tabs[moved];
+            areas.push({ tab: moved, r1: 0, c1: 0, r2: Math.max(0, info.rows - 1), c2: Math.max(0, info.cols - 1) });
+          }
+          if (areas.length > 0) await refreshDependents(store, index, areas, undefined, true);
+          const next = Math.max(0, openId ? store.tabIndexById(openId) : 0);
+          const grid = gridRef.current;
+          if (grid) {
+            // The open tab moved to another place in the list: the grid has to read the new one.
+            if (next !== live.current.tab) grid.setData(tabData(store, next));
+            applyLayout(grid, store, next);
+          }
+          setTab(next);
+          setVersion((n) => n + 1);
+          host?.onMerged?.();
+        } catch (error) {
+          mergedIds.current.delete(version.eventId); // try again when it comes round again
+          toast(error instanceof Error ? `Couldn't merge a collaborator's changes: ${error.message}` : "Couldn't merge a collaborator's changes.", "error");
+        }
+      }
+    });
+    refreshQueue.current = job.catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, incoming, store]);
 
   const switchTab = (index: number) => {
     setTab(index);
@@ -819,7 +1031,7 @@ export function BigSheetView({
         title: entry.title,
         onProgress: (done, total) => setCalculating(`Preparing the .xlsx… ${done} of ${total} parts`),
       });
-      downloadBlob(`${fileSafeName(entry.title || "sheet")}.xlsx`, blob);
+      await downloadBlob(`${fileSafeName(entry.title || "sheet")}.xlsx`, blob);
       toast("The .xlsx file is ready. It has your latest edits, saved or not.", "success");
     } catch (error) {
       toast(error instanceof Error ? error.message : "Couldn't prepare the .xlsx file.", "error");
@@ -980,7 +1192,7 @@ export function BigSheetView({
   /** `auto`: started by autosave, not by the Save button (no "Saved." toast; a failed one is not retried by itself). */
   const save = useCallback(async (auto = false) => {
     if (host) {
-      if (store.hasChanges) await host.save();
+      if (store.hasChanges || host.unsaved) await host.save();
       return;
     }
     if (!store.hasChanges || savingRef.current) return;
@@ -1013,7 +1225,9 @@ export function BigSheetView({
       uploadProgress.dismiss();
       saved = true;
       // Files this save replaced are removed from the servers, signed with the sheet's edit key (no prompt, never blocks).
-      void deleteBlobs(store.publishedBlobs(), { signer: target.signer }).catch(() => {});
+      // Not on collaborative sheets: another writer's version may still point at those files.
+      const replaced = store.publishedBlobs();
+      if (!entry.collab) void deleteBlobs(replaced, { signer: target.signer }).catch(() => {});
       if (!auto) toast("Saved.", "success");
     } catch (error) {
       uploadProgress.dismiss();
@@ -1025,6 +1239,12 @@ export function BigSheetView({
       if (saved && store.hasChanges) autosaveRef.current();
     }
   }, [entry, host, library, store, toast]);
+  // Tab and title changes are not sent live: they travel with a save, made soon after them.
+  const saveSoonTimer = useRef(0);
+  saveSoonRef.current = () => {
+    window.clearTimeout(saveSoonTimer.current);
+    saveSoonTimer.current = window.setTimeout(() => void save(true), 1500);
+  };
 
   // Autosave: a while after the last real edit the changes are saved (only when something was edited).
   // Each save uploads the changed chunks and asks the signer, hence the longer wait than for small sheets.
@@ -1332,7 +1552,7 @@ export function BigSheetView({
         </span>
         <button
           type="button"
-          className="big-sheet-calc"
+          className="big-sheet-calc big-sheet-calc-mode"
           title={manualCalc ? "Manual calculation: formulas update only when you recalculate (F9). Click to switch to automatic." : "Automatic calculation. Click to switch to manual."}
           onClick={() => setManualCalc((on) => !on)}
         >
@@ -1357,13 +1577,13 @@ export function BigSheetView({
         <span className="big-sheet-note">
           {calculating ?? (store.tabs[tab].layout.filter && !selectedCell?.comment ? `Filter on column ${columnName(store.tabs[tab].layout.filter.col)} ${store.tabs[tab].layout.filter.summary} · ${store.tabs[tab].layout.filter.hidden.length.toLocaleString()} rows hidden` : selectedCell?.comment ? `💬 ${selectedCell.comment}` : totals || `${rows.toLocaleString()} rows${store.inMemory ? "" : " · large sheet mode"}${canEdit ? "" : " · read-only"}`)}
         </span>
-        <button type="button" className="big-sheet-calc" disabled={!!calculating} onClick={() => void downloadXlsx()} title="Download every tab as an .xlsx file">
+        <button type="button" className="big-sheet-calc big-sheet-download" disabled={!!calculating} onClick={() => void downloadXlsx()} title="Download every tab as an .xlsx file">
           Download .xlsx
         </button>
         {canEdit && (
-          <button type="button" className="btn btn-primary btn-sm" disabled={saving || !!host?.saving || !store.hasChanges} onClick={() => void save()}>
+          <button type="button" className={`btn btn-primary btn-sm big-sheet-save${store.hasChanges || host?.unsaved ? "" : " is-clean"}`} disabled={saving || !!host?.saving || !(store.hasChanges || host?.unsaved)} onClick={() => void save()}>
             {saving || host?.saving ? <Loader2 size={14} className="spin" /> : <Save size={14} />}
-            {store.hasChanges ? (store.inMemory || store.dirtyCount === 0 ? "Save" : `Save ${store.dirtyCount} changed chunk${store.dirtyCount === 1 ? "" : "s"}`) : "Saved"}
+            {store.hasChanges || host?.unsaved ? (store.inMemory || store.dirtyCount === 0 ? "Save" : `Save ${store.dirtyCount} changed chunk${store.dirtyCount === 1 ? "" : "s"}`) : "Saved"}
           </button>
         )}
       </div>
@@ -1486,6 +1706,7 @@ export function BigSheetView({
       )}
       <div className="big-sheet-scroll big-sheet-canvas">
         <div ref={hostRef} className="big-sheet-host" />
+        <input ref={keyboardRef} className="big-keyboard-keeper" aria-hidden="true" tabIndex={-1} />
         {editing && editRect && help && (
           <div className="big-help" style={{ top: Math.max(0, editRect.y - 30), left: editRect.x }} role="status">
             <b>{help.name}</b>(

@@ -10,10 +10,10 @@ import {
 } from "react";
 import { nip19, SimplePool } from "nostr-tools";
 import { encryptSecretKey } from "@formstr/signer";
-import type { Signer as FormstrSigner, StoredAccount } from "@formstr/signer";
+import type { AndroidSignerAppInfo, Signer as FormstrSigner, StoredAccount } from "@formstr/signer";
 import { DEFAULT_RELAYS } from "../lib/constants";
 import { fetchUserRelays } from "../lib/nostr";
-import { signerInstance } from "../lib/signerInstance";
+import { nip55Available, signerInstance } from "../lib/signerInstance";
 import { setLocalRelayRelays } from "../lib/localRelay";
 import { mergeRelays, toNpub } from "../lib/utils";
 
@@ -34,6 +34,9 @@ interface AuthContextValue {
   loginWithNcryptsec: (ncryptsec: string, passphrase: string) => Promise<void>;
   importNsec: (nsec: string, passphrase: string) => Promise<void>;
   loginWithBunker: (uri: string) => Promise<void>;
+  /** NIP-55 signer apps installed on this phone (empty outside the Android app). */
+  listSignerApps: () => Promise<AndroidSignerAppInfo[]>;
+  loginWithSignerApp: (packageName: string) => Promise<void>;
   unlockWithPassphrase: (passphrase: string) => Promise<void>;
   reconnectRemote: () => Promise<void>;
   logout: () => Promise<void>;
@@ -154,6 +157,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [sync],
   );
 
+  const listSignerApps = useCallback(async () => (nip55Available ? signerInstance.listAndroidSignerApps() : []), []);
+
+  const loginWithSignerApp = useCallback(
+    async (packageName: string) => {
+      await signerInstance.loginWithAndroidSigner({ packageName });
+      sync();
+    },
+    [sync],
+  );
+
   const unlockWithPassphrase = useCallback(
     async (passphrase: string) => {
       const activeAccount = signerInstance.getActiveAccount();
@@ -211,6 +224,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loginWithNcryptsec,
       importNsec,
       loginWithBunker,
+      listSignerApps,
+      loginWithSignerApp,
       unlockWithPassphrase,
       reconnectRemote,
       logout,
@@ -230,6 +245,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loginWithNcryptsec,
       importNsec,
       loginWithBunker,
+      listSignerApps,
+      loginWithSignerApp,
       unlockWithPassphrase,
       reconnectRemote,
       logout,

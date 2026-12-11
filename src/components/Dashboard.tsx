@@ -277,7 +277,7 @@ export function Dashboard() {
                     icon={<Download size={15} />}
                     label="Download recovery file"
                     onClick={() => {
-                      downloadText(
+                      void downloadText(
                         `formstr-sheets-recovery-${(auth.npub ?? userPubkey).slice(0, 12)}.txt`,
                         [
                           "Formstr Sheets — account recovery",
@@ -338,7 +338,7 @@ export function Dashboard() {
           <div>
             <span className="eyebrow">Your library</span>
             <h1>Sheets</h1>
-            <p>Private grids, encrypted on the relays you choose.</p>
+            <p>Private grids, encrypted on your device and stored on servers you choose.</p>
           </div>
           <div className="dashboard-actions">
             <label className="search-field">
@@ -430,7 +430,7 @@ export function Dashboard() {
             <p>
               {search
                 ? "Try a different title or clear the search."
-                : "Start from scratch or borrow a template. Every cell is encrypted before it touches a relay."}
+                : "Start from scratch or borrow a template. Every cell is encrypted before it leaves this device."}
             </p>
             <div className="empty-actions">
               <button type="button" className="btn btn-primary" onClick={() => setNewOpen(true)}>
@@ -463,7 +463,7 @@ export function Dashboard() {
                     if (event.key === "Enter") openEntry(entry);
                   }}
                 >
-                  <SheetPreview color={entry.color || "#FF5A36"} seed={entry.coordinate} />
+                  <SheetPreview color={entry.color || "#E5484D"} seed={entry.coordinate} />
                   <div className="sheet-card-body">
                     <div className="sheet-card-title-row">
                       <div>
@@ -497,7 +497,7 @@ export function Dashboard() {
                                   void copyLink(entry, "view");
                                 }}
                               />
-                              {entry.editKey && (
+                              {(entry.collab ? entry.collab.mode === "link" && !!entry.collab.linkWriteKey : !!entry.editKey) && (
                                 <MenuItem
                                   icon={<KeyRound size={15} />}
                                   label="Copy edit link"
@@ -534,6 +534,11 @@ export function Dashboard() {
                       <span className={`role-chip role-${entry.role}`}>
                         {entry.role === "owner" ? "Owner" : entry.role === "editor" ? "Editor" : "Viewer"}
                       </span>
+                      {entry.draft && (
+                        <span className="sheet-card-draft" title="Only on this device until you save it">
+                          Not saved yet
+                        </span>
+                      )}
                       {entry.storedBytes ? (
                         <span className="sheet-card-size" title="Encrypted size in storage">
                           {formatBytes(entry.storedBytes)}
@@ -559,6 +564,10 @@ export function Dashboard() {
           </div>
         )}
 
+        <button type="button" className="fab-new" onClick={() => setNewOpen(true)}>
+          <Plus size={20} /> New sheet
+        </button>
+
         <footer className="dashboard-footer">
           <LogoMark size={18} />
           <span>Encrypted with NIP-44 · Keys stay on your device</span>
@@ -582,9 +591,11 @@ export function Dashboard() {
         onClose={() => (deleting ? undefined : setDeleteTarget(null))}
         title={deleteTarget?.role === "owner" ? "Delete this spreadsheet?" : "Remove from your sheets?"}
         subtitle={
-          deleteTarget?.role === "owner"
-            ? "A deletion request is published to relays. People who already opened it may still hold copies."
-            : "This only removes it from your library. The owner's access grants are unchanged."
+          deleteTarget?.draft
+            ? "It was never saved, so it only exists on this device."
+            : deleteTarget?.role === "owner"
+              ? "It is removed from your storage servers and relays. Anyone you shared it with may still have a copy."
+              : "This only removes it from your library. The owner's access grants are unchanged."
         }
         size="sm"
         footer={

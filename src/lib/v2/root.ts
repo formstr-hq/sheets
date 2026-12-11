@@ -13,9 +13,12 @@ import { base64ToBytes, bytesToBase64, frame, unframe } from "./codec";
 import { assembleChunks, colsForSheet } from "./chunks";
 import type { RowRun } from "../workbook/ids";
 import { ArrayAxis, RunAxis, formulaFromIds, hasIdRefs, type Tombstones } from "./idRefs";
+import type { Stamp } from "../collab/hlc";
 
 export const ROOT_SCHEMA = "formstr.sheets.root";
 export const ROOT_VERSION = 2;
+/** Roots of collaborative (multi-writer) sheets; see docs/collaboration.md. Readers accept both. */
+export const ROOT_VERSION_COLLAB = 3;
 
 /**
  * Largest root plaintext we will ever encrypt. The binding limit is the relay's
@@ -63,7 +66,7 @@ export interface ChunkEntry {
   runs?: RowRun[];
 }
 
-type TabMeta = Pick<WorkbookSheet, "id" | "name" | "order" | "hidden" | "color" | "showGridLines">;
+type TabMeta = Pick<WorkbookSheet, "id" | "name" | "order" | "hidden" | "color" | "showGridLines" | "st">;
 type TabBody = Omit<WorkbookSheet, keyof TabMeta>;
 
 export interface RootTab extends TabMeta {
@@ -82,7 +85,7 @@ export interface RootTab extends TabMeta {
 
 export interface SheetRootV2 {
   schema: typeof ROOT_SCHEMA;
-  v: typeof ROOT_VERSION;
+  v: typeof ROOT_VERSION | typeof ROOT_VERSION_COLLAB;
   title: string;
   activeSheetId: string;
   createdAt: number;
@@ -92,7 +95,17 @@ export interface SheetRootV2 {
   servers: string[];
   /** "id": formulas in the chunks name rows and columns by id (spec 4.1), not by position. Absent: A1 text. */
   refs?: "id";
+  /** When the title changed and which tabs were deleted (collaboration: the newest stamp wins). */
+  stamps?: RootStamps;
+  /** Other writers' versions already merged into this one: author pubkey -> event id (collaboration). */
+  seen?: Record<string, string>;
   tabs: RootTab[];
+}
+
+export interface RootStamps {
+  title?: Stamp;
+  /** Tabs deleted by someone, by tab id. */
+  deletedTabs?: Record<string, Stamp>;
 }
 
 export type SheetStorage = "inline" | "blossom";
@@ -202,14 +215,14 @@ export function isSheetRootV2(value: unknown): value is SheetRootV2 {
     !!value &&
     typeof value === "object" &&
     (value as { schema?: unknown }).schema === ROOT_SCHEMA &&
-    (value as { v?: unknown }).v === ROOT_VERSION &&
+    ((value as { v?: unknown }).v === ROOT_VERSION || (value as { v?: unknown }).v === ROOT_VERSION_COLLAB) &&
     Array.isArray((value as { tabs?: unknown }).tabs)
   );
 }
 
 export function splitTab(sheet: WorkbookSheet): { meta: TabMeta; body: TabBody } {
-  const { id, name, order, hidden, color, showGridLines, ...body } = sheet;
-  return { meta: { id, name, order, hidden, color, showGridLines }, body };
+  const { id, name, order, hidden, color, showGridLines, st, ...body } = sheet;
+  return { meta: { id, name, order, hidden, color, showGridLines, ...(st ? { st } : {}) }, body };
 }
 
 function rootShell(doc: WorkbookDocument, servers: string[], tabs: RootTab[]): SheetRootV2 {
@@ -223,6 +236,8 @@ function rootShell(doc: WorkbookDocument, servers: string[], tabs: RootTab[]): S
     epoch: 1,
     servers,
     tabs,
+    ...(doc.collab?.stamps ? { stamps: doc.collab.stamps } : {}),
+    ...(doc.collab?.seen ? { seen: doc.collab.seen } : {}),
   };
 }
 
@@ -341,6 +356,7 @@ export async function parseRootV2(
       hidden: tab.hidden,
       color: tab.color,
       showGridLines: tab.showGridLines,
+      ...(tab.st ? { st: tab.st } : {}),
     });
   }
   if (root.refs === "id") resolveIdRefs(sheets);
@@ -352,6 +368,7 @@ export async function parseRootV2(
     createdAt: root.createdAt,
     updatedAt: root.updatedAt,
     sheets,
+    ...(root.stamps || root.seen ? { collab: { ...(root.stamps ? { stamps: root.stamps } : {}), ...(root.seen ? { seen: root.seen } : {}) } } : {}),
   };
 }
 

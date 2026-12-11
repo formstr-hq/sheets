@@ -61,10 +61,8 @@ describe("sheet crypto", () => {
     });
     expect(event.pubkey).toBe(keys.editPubkey);
     expect(event.kind).toBe(33460);
-    expect(event.tags).toContainEqual(["d", "test"]);
-    expect(event.tags).toContainEqual(["encrypted", "nip44"]);
-    expect(event.tags).toContainEqual(["v", "2"]);
-    expect(event.tags).toContainEqual(["storage", "blossom"]);
+    // Nothing beyond what readers need: no client, topic, encryption or storage tags for relays to profile.
+    expect(event.tags).toEqual([["d", "test"], ["v", "2"]]);
     const decrypted = JSON.parse(decryptWithSecret(event.content, keys.viewKey)) as {
       title: string;
       v: number;
@@ -161,8 +159,8 @@ describe("sheet storage on Blossom", () => {
       editKey: keys.editKey,
       blossom: { servers: [SERVER], env: { fetch: net.fetch } },
     });
-    expect(event.tags).toContainEqual(["storage", "blossom"]);
     expect(net.uploads).toHaveLength(1);
+    expect(event.tags).toEqual([["d", "small"], ["v", "2"]]);
   });
 
   it("stores a large sheet on Blossom and leaves only a small pointer in the event", async () => {
@@ -177,7 +175,6 @@ describe("sheet storage on Blossom", () => {
     });
 
     expect(event.tags).toContainEqual(["v", "2"]);
-    expect(event.tags).toContainEqual(["storage", "blossom"]);
     expect(event.content.length).toBeLessThan(5_000);
     expect(net.uploads).toHaveLength(1);
     // The cell text is nowhere in what the relay or the Blossom server sees.

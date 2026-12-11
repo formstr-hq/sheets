@@ -92,6 +92,14 @@ export const LIGHT_THEME: GridTheme = {
   loading: "#f3f4f6",
 };
 
+/** Someone else's selected cell (live collaboration). */
+export interface RemoteCursor {
+  row: number;
+  col: number;
+  color: string;
+  label: string;
+}
+
 export interface GridOptions {
   data: GridData;
   rowHeight?: number;
@@ -131,6 +139,8 @@ export interface GridOptions {
   onReferenceDrag?(from: Cell, to: Cell): void;
   /** The pictures floating over the sheet. */
   images?(): readonly GridImage[];
+  /** Other people's selected cells (live collaboration), drawn as an outline in their colour with their name. */
+  remoteCursors?(): readonly RemoteCursor[];
   /** A picture was moved or resized (the new place), or deleted with Delete/Backspace (null). */
   onImageChange?(id: string, change: Omit<GridImage, "id" | "src"> | null): void;
   /** Ctrl+wheel or Ctrl +/-/0 changed the zoom (1 = 100%). */
@@ -198,6 +208,8 @@ export class Grid {
   private observer?: ResizeObserver;
   /** While the fill handle is dragged: the range it would fill. */
   private fillPreview: Range | null = null;
+  /** A finger on the grid. Fingers scroll natively; one that lifts where it went down is a tap (see onTouchUp). */
+  private touch: { id: number; x: number; y: number; left: number; top: number } | null = null;
   private drag: { kind: "cells" | "row" | "col"; from: number } | { kind: "fill"; source: Range } | { kind: "move"; source: Range; grab: Cell } | { kind: "resize"; axis: "row" | "col"; index: number; start: number; size: number } | { kind: "reference"; from: Cell } | { kind: "image"; id: string; mode: "move" | "resize"; startX: number; startY: number; rect: { x: number; y: number; width: number; height: number } } | null = null;
   private selectedImage: string | null = null;
   /** Where a picture is while it is being dragged (screen position relative to the grid, unzoomed). */
@@ -235,6 +247,8 @@ export class Grid {
     this.scroller.addEventListener("pointerdown", this.onPointerDown);
     this.scroller.addEventListener("pointermove", this.onPointerMove);
     this.scroller.addEventListener("pointerup", this.onPointerUp);
+    // The browser took the finger over to scroll: that was not a tap.
+    this.scroller.addEventListener("pointercancel", this.onPointerCancel);
     this.scroller.addEventListener("dblclick", this.onDoubleClick);
     this.scroller.addEventListener("contextmenu", this.onContextMenu);
     this.scroller.addEventListener("wheel", this.onWheel, { passive: false });
@@ -516,6 +530,7 @@ export class Grid {
         ctx.rect(cb.start, rb.start, cb.stop - cb.start, rb.stop - rb.start);
         ctx.clip();
         this.drawBlock(rb, cb, fonts);
+        this.drawRemoteCursors(rb, cb);
         this.drawSelection(rb, cb);
         ctx.restore();
       }
@@ -858,6 +873,32 @@ export class Grid {
     ctx.fillText(text, 0, 0);
   }
 
+  private drawRemoteCursors(rb: Band, cb: Band): void {
+    const cursors = this.options.remoteCursors?.() ?? [];
+    if (cursors.length === 0) return;
+    const { ctx, theme } = this;
+    for (const cursor of cursors) {
+      if (cursor.row < rb.first || cursor.row >= rb.end || cursor.col < cb.first || cursor.col >= cb.end) continue;
+      const top = rb.pos[cursor.row - rb.first];
+      const left = cb.pos[cursor.col - cb.first];
+      const width = this.cols.size(cursor.col);
+      const height = this.rows.size(cursor.row);
+      ctx.strokeStyle = cursor.color;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(left + 1, top + 1, width - 2, height - 2);
+      // The name sits on the cell's top edge, like a tab.
+      ctx.font = `600 10px ${theme.font}`;
+      const label = cursor.label.length > 18 ? `${cursor.label.slice(0, 17)}…` : cursor.label;
+      const textWidth = ctx.measureText(label).width + 8;
+      const tagTop = Math.max(rb.start, top - 14);
+      ctx.fillStyle = cursor.color;
+      ctx.fillRect(left, tagTop, textWidth, 14);
+      ctx.fillStyle = "#ffffff";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, left + 4, tagTop + 7);
+    }
+  }
+
   private drawSelection(rb: Band, cb: Band): void {
     const sel = this.selection;
     if (!sel) return;
@@ -1054,6 +1095,12 @@ export class Grid {
 
   private onPointerDown = (event: PointerEvent): void => {
     if (event.button !== 0) return;
+    // A finger must scroll the sheet, not drag out a selection: nothing is captured or prevented here,
+    // and the tap is handled when the finger lifts.
+    if (event.pointerType === "touch") {
+      this.touch = event.isPrimary ? { id: event.pointerId, x: event.clientX, y: event.clientY, left: this.scroller.scrollLeft, top: this.scroller.scrollTop } : null;
+      return;
+    }
     const hit = this.hit(event.clientX, event.clientY);
     // The scrollbars sit inside the scroller; ignore presses on them.
     if (hit.px >= this.width || hit.py >= this.height) return;
@@ -1185,7 +1232,49 @@ export class Grid {
     }
   };
 
+  private onPointerCancel = (): void => {
+    this.touch = null;
+  };
+
+  /** How far (CSS px) a finger may wander and still count as a tap. */
+  private static readonly TAP_SLOP = 10;
+
+  /**
+   * A tap: selects what was tapped, ticks a checkbox, or picks a reference while a formula is being typed.
+   * Tapping the cell that is already active opens the editor, since a phone has no keyboard to start typing into it.
+   */
+  private onTouchUp(event: PointerEvent): void {
+    const start = this.touch;
+    this.touch = null;
+    if (!start || start.id !== event.pointerId) return;
+    const scrolled = this.scroller.scrollLeft !== start.left || this.scroller.scrollTop !== start.top;
+    if (scrolled || Math.hypot(event.clientX - start.x, event.clientY - start.y) > Grid.TAP_SLOP) return;
+    const hit = this.hit(event.clientX, event.clientY);
+    if (hit.px >= this.width || hit.py >= this.height) return;
+    const bounds = { rows: this.rows, cols: this.cols };
+    if (hit.onRowHead && hit.onColHead) return this.select(selectAll(bounds), false);
+    if (hit.onColHead) return this.select(wholeCol(bounds, hit.col), false);
+    if (hit.onRowHead) return this.select(wholeRow(bounds, hit.row), false);
+    const cell = { row: hit.row, col: hit.col };
+    if (this.options.onReference?.(cell)) return;
+    if (this.options.onToggle && this.data.cell(hit.row, hit.col)?.checkbox !== undefined) {
+      const box = this.cellRect(cell);
+      // Fingers are wider than a mouse pointer: a generous target around the box.
+      if (Math.abs(hit.px - (box.x + box.width / 2) / this.zoom) <= 16 && Math.abs(hit.py - (box.y + box.height / 2) / this.zoom) <= 16) this.options.onToggle(cell);
+    }
+    const sel = this.selection;
+    const active = sel?.active;
+    const alone = sel?.ranges.length === 1 && sel.ranges[0].r1 === sel.ranges[0].r2 && sel.ranges[0].c1 === sel.ranges[0].c2;
+    if (active && alone && active.row === hit.row && active.col === hit.col) {
+      this.options.onEdit?.(cell, undefined);
+      return;
+    }
+    this.focus();
+    this.select(single(cell), false);
+  }
+
   private onPointerUp = (event: PointerEvent): void => {
+    if (event.pointerType === "touch") return this.onTouchUp(event);
     const drag = this.drag;
     this.drag = null;
     if (this.scroller.hasPointerCapture(event.pointerId)) this.scroller.releasePointerCapture(event.pointerId);
