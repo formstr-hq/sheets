@@ -160,6 +160,7 @@ describe("sheet storage on Blossom", () => {
       blossom: { servers: [SERVER], env: { fetch: net.fetch } },
     });
     expect(net.uploads).toHaveLength(1);
+    expect(event.tags).toEqual([["d", "small"], ["v", "2"]]);
   });
 
   it("stores a large sheet on Blossom and leaves only a small pointer in the event", async () => {
