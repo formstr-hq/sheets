@@ -302,7 +302,6 @@ describe("reading older formats", () => {
     const keys = generateDocKeys();
     const doc = docOf(noisySheet(5, 3));
     const event = sheetEventFromRoot({ sheetId: "s", viewKey: keys.viewKey, editKey: keys.editKey }, await buildInlineRoot(doc));
-    expect(event.tags).toContainEqual(["storage", "inline"]);
     const loaded = await decodeSheetEvent(event, keys.viewKey);
     expect(loaded.sheets[0].cells).toEqual(doc.sheets[0].cells);
   });

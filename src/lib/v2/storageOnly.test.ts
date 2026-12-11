@@ -22,7 +22,6 @@ describe("every save goes to Blossom, signed with the sheet's own edit key", () 
       editKey: keys.editKey,
       blossom: { servers: [SERVER], env: { fetch: net.fetch, ...quick } },
     });
-    expect(event.tags).toContainEqual(["storage", "blossom"]);
     expect(net.uploads).toHaveLength(1);
     expect(net.owners.get(net.uploads[0].hash)).toBe(keys.editPubkey);
     const loaded = await decodeSheetEvent(event, keys.viewKey, undefined, { servers: [], env: { fetch: net.fetch } });

@@ -140,3 +140,29 @@ describe("versions and roster", () => {
     expect(await unwrapInvitation(carol, wrap)).toBeNull();
   });
 });
+
+describe("what relays can see", () => {
+  it("versions and rosters carry only the tags readers need (no client, epoch or encryption tags)", () => {
+    const { anchorSecret, keys } = setup();
+    keys.viewKeys[2] = newAuthorKey();
+    const version = buildVersionEvent({ keys, epoch: 2, root: root("x"), secret: anchorSecret });
+    expect(version.tags).toEqual([["d", "sheet1"], ["a", `33460:${keys.anchor}:sheet1`], ["v", "3"]]);
+    // Without the epoch tag the reader still finds the right key.
+    expect(readVersion(version, keys)?.epoch).toBe(2);
+    const roster = buildRosterEvent({ keys, roster: { v: 1, epoch: 2, mode: "invited", members: [] }, anchorSecret });
+    expect(roster.tags).toEqual([["d", "sheet1"]]);
+  });
+
+  it("an invitation's wrap and seal are dated up to two days back; the real time stays inside", async () => {
+    const alice = person();
+    const bob = person();
+    const now = Math.floor(Date.now() / 1000);
+    const wraps = await Promise.all(
+      Array.from({ length: 8 }, () => wrapInvitation(alice, bob.pubkey, { sheetId: "s", anchor: "a".repeat(64), viewKeys: {}, epoch: 1, role: "viewer", title: "", ownerPubkey: alice.pubkey })),
+    );
+    for (const wrap of wraps) expect(wrap.created_at).toBeGreaterThanOrEqual(now - 2 * 24 * 3600 - 1);
+    expect(wraps.some((wrap) => wrap.created_at < now - 60)).toBe(true);
+    const opened = await unwrapInvitation(bob, wraps[0]);
+    expect(opened?.createdAt).toBeGreaterThanOrEqual(now);
+  });
+});

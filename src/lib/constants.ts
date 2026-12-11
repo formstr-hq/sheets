@@ -1,6 +1,5 @@
 export const APP_NAME = "Formstr Sheets";
 export const APP_URL = "https://sheets.formstr.app";
-export const CLIENT_TAG = "formstr-sheets";
 
 export const KIND_SHEET = 33460;
 export const KIND_SHEET_GRANT = 33461;

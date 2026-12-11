@@ -11,7 +11,6 @@ import {
 import { nip19, type Event } from "nostr-tools";
 import type { Sheet } from "../lib/legacy/fortuneFormat";
 import {
-  CLIENT_TAG,
   KIND_APP_DATA,
   KIND_BLOSSOM_SERVERS,
   UPLOAD_PREFS_D,
@@ -103,6 +102,7 @@ import {
   type Version,
 } from "../lib/collab/versions";
 import { entryFromInvitation, entryFromLinkKeys, latestInvitations, linkKeys } from "../lib/collab/sharing";
+import { libraryDTag } from "../lib/libraryTag";
 import { canWrite, fetchCollabState, isCollab, myAuthor, sheetKeysOf, storedWriterSecret, writerFor } from "../lib/collab/sheetCollab";
 import type { TheirVersion } from "../lib/collab/merge";
 
@@ -291,7 +291,6 @@ async function loadMetaEntries(
   for (const event of events) {
     const d = event.tags.find((tag) => tag[0] === "d")?.[1];
     if (!d) continue;
-    timestamps.set(d, Math.max(timestamps.get(d) ?? 0, event.created_at));
     try {
       const json = await signer.nip44Decrypt(pubkey, event.content);
       const parsed = JSON.parse(json) as SheetMetaPayload | SheetIndexPayload;
@@ -308,9 +307,14 @@ async function loadMetaEntries(
         continue;
       }
       const meta = parsed as SheetMetaPayload;
+      // The sheet's address comes from the entry itself: the tag is a hash (lib/libraryTag.ts), or the address
+      // in entries saved before that.
+      const coordinate = (meta.entry as { coordinate?: unknown } | undefined)?.coordinate;
+      const key = typeof coordinate === "string" && coordinate ? coordinate : d;
+      timestamps.set(key, Math.max(timestamps.get(key) ?? 0, event.created_at));
       if (meta.deleted) {
-        deleted.add(d);
-        entries.delete(d);
+        deleted.add(key);
+        entries.delete(key);
         continue;
       }
       const entry = normalizeEntry(meta.entry ?? meta);
@@ -627,11 +631,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
       const signed = await signer.signEvent({
         kind: KIND_SHEET_META,
         created_at: createdAt,
-        tags: [
-          ["d", entry.coordinate],
-          ["client", CLIENT_TAG],
-          ["encrypted", "nip44"],
-        ],
+        tags: [["d", await libraryDTag(entry)]],
         content,
       });
       await publishEvent(signed, relays);
@@ -1664,10 +1664,6 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         tags: [
           ["d", `${entry.id}:${collaborator.pubkey}`],
           ["p", collaborator.pubkey],
-          ["a", entry.coordinate],
-          ["t", "sheet-grant"],
-          ["client", CLIENT_TAG],
-          ["encrypted", "nip44"],
         ],
         content,
       });
@@ -1743,11 +1739,6 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         tags: [
           ["d", dTag],
           ["p", targetPubkey],
-          ["a", entry.coordinate],
-          ["t", "sheet-grant"],
-          ["revoked", "1"],
-          ["client", CLIENT_TAG],
-          ["encrypted", "nip44"],
         ],
         content,
       });

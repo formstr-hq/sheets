@@ -7,7 +7,7 @@ import {
   type EventTemplate,
 } from "nostr-tools";
 import { bytesToHex, hexToBytes } from "nostr-tools/utils";
-import { KIND_SHEET, CLIENT_TAG } from "./constants";
+import { KIND_SHEET } from "./constants";
 import type { SheetDocument } from "./types";
 import { normalizeWorkbook } from "./workbook";
 import { padCols, padRuns } from "./workbook/ids";
@@ -25,7 +25,6 @@ import {
   parseRootV2,
   rootSize,
   serializeRoot,
-  storageOf,
   type BlobRef,
   type ChunkEntry,
   type SheetRootV2,
@@ -378,11 +377,7 @@ export function sheetEventFromRoot(
     created_at: createdAt,
     tags: [
       ["d", params.sheetId],
-      ["t", "formstr-sheet"],
-      ["client", CLIENT_TAG],
-      ["encrypted", "nip44"],
       ["v", String(ROOT_VERSION)],
-      ["storage", storageOf(rootValue)],
     ],
     content: encryptWithSecret(root, params.viewKey),
   };
@@ -434,7 +429,7 @@ export function buildSheetDeletionEvent(params: {
     kind: 5,
     created_at: params.createdAt ?? Math.floor(Date.now() / 1000),
     tags,
-    content: "Delete spreadsheet",
+    content: "",
   };
   return finalizeEvent(template, hexToBytes(params.editKey));
 }

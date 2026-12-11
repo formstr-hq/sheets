@@ -30,8 +30,9 @@ re-uploading a single chunk (chunks are encrypted with their own keys; only the 
 ### Versions — kind `33460`, one per writer
 
 Each writer has their own replaceable slot: `d` = `sheetId`, signed by the owner's anchor key or the
-writer's author key. Tags: `["d", sheetId]`, `["a", "33460:<anchor>:<sheetId>"]`, `["v", "3"]`,
-`["e", epoch]`. Content: NIP-44 (view key of `epoch`) of a **v3 root**:
+writer's author key. Tags: `["d", sheetId]`, `["a", "33460:<anchor>:<sheetId>"]`, `["v", "3"]`, and
+nothing else (no client, epoch or encryption tags: readers try each view key they hold). Content: NIP-44
+(view key of the epoch) of a **v3 root**:
 
 ```jsonc
 {
@@ -76,6 +77,9 @@ has the sheet from an edit link, since the roster lets the link write, not them 
 - the roster mode is `link` and its link signature verifies against `linkWriter`.
 
 ### Invitations — NIP-59 gift wraps (kind `1059`, `["k", "33461"]`)
+
+The wrap and the seal are dated up to two days in the past (NIP-59), so relays can't tell when a sheet was
+shared; the true time is on the rumor inside.
 
 The owner sends each member the sheet's address, view keys (every epoch they may read) and role, sealed
 and gift-wrapped, so relays learn neither the sender nor the sheet. Removing someone sends the new
