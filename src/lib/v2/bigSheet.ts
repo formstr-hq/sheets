@@ -16,7 +16,7 @@ import { downloadTabBody } from "./blossom";
 import { editLayout, type StructEdit } from "./layoutEdit";
 import type { ColumnFilter } from "./bigFilter";
 import { ArrayAxis, RunAxis, dropSheetRefs, formulaFromIds, formulaToIds, hasIdRefs, tombstonesFor, type RefContext, type Tombstones } from "./idRefs";
-import { FRAME_TYPE_TAB_INDEX, ROOT_SCHEMA, ROOT_VERSION, resolveChunks, type ChunkEntry, type RootStamps, type RootTab, type SheetRootV2 } from "./root";
+import { FRAME_TYPE_TAB_INDEX, ROOT_SCHEMA, ROOT_VERSION, resolveChunks, type BlobRef, type ChunkEntry, type RootStamps, type RootTab, type SheetRootV2 } from "./root";
 import { randomId } from "../utils";
 import { BlobJanitor, type BlobHold } from "./cleanup";
 import { HybridClock, type Stamp } from "../collab/hlc";
@@ -352,11 +352,17 @@ export class BigSheetStore {
   blobHolds(): BlobHold[] {
     const servers = [...this.root.servers];
     const holds = new Map<string, BlobHold>();
-    const add = (ref: { x: string }) => holds.set(ref.x, { x: ref.x, servers });
-    for (const tab of this.tabs) for (const chunk of tab.chunks) add(chunk.ref);
+    const add = (x: string) => holds.set(x, { x, servers });
+    for (const tab of this.tabs) for (const chunk of tab.chunks) add(chunk.ref.x);
+    // The last published root too: a tab reordered or deleted after that save began is still pointed at by it.
+    for (const tab of this.root.tabs) {
+      if (tab.blob) add(tab.blob.x);
+      if (Array.isArray(tab.chunks)) for (const chunk of tab.chunks) add(chunk.ref.x);
+      else if (tab.chunks) add(tab.chunks.index.x);
+    }
     for (const tab of this.tabRoots) {
-      if (tab.chunks && !Array.isArray(tab.chunks)) add(tab.chunks.index);
-      if (tab.blob) add(tab.blob);
+      if (tab.chunks && !Array.isArray(tab.chunks)) add(tab.chunks.index.x);
+      if (tab.blob) add(tab.blob.x);
     }
     return [...holds.values()];
   }
@@ -413,8 +419,8 @@ export class BigSheetStore {
     return out;
   }
 
-  private toStoredCells(tab: number, cells: Record<string, WorkbookCell>): Record<string, WorkbookCell> {
-    let ctx: RefContext | undefined;
+  private toStoredCells(tab: number, cells: Record<string, WorkbookCell>, known?: RefContext): Record<string, WorkbookCell> {
+    let ctx = known;
     let out = cells;
     for (const [key, cell] of Object.entries(cells)) {
       if (!cell.formula) continue;
@@ -1682,7 +1688,12 @@ export class BigSheetStore {
    * Uploads the edited chunks under one signature and returns the root that points at them.
    * The caller signs and publishes the root event.
    */
-  async save(options: UploadOptions): Promise<SheetRootV2> {
+  async save(
+    options: UploadOptions,
+    /** Called with the root before this save counts as done: a caller that publishes the event passes `publishEvent` here,
+     * so the edits stay unsaved (and are retried) when the relay does not take the root. */
+    publish?: (root: SheetRootV2) => Promise<void>,
+  ): Promise<SheetRootV2> {
     if (this.dirty.size === 0 && !this.metaDirty) return this.root;
     const stamp = this.changes;
     const metaStamp = this.metaAt;
@@ -1690,6 +1701,30 @@ export class BigSheetStore {
     const sentAt = new Map(keys.map((key) => [key, this.dirtyAt.get(key)] as const));
     const staged: StagedBlob[] = [];
     const targets: { tab: number; chunk: number }[] = [];
+    // Save the sheet as it is NOW. Tabs can be reordered, added or deleted while the upload runs (seconds);
+    // the root published by this save must not mix those later edits with the chunks sent here.
+    const startTabs = this.tabs.map((info, index) => ({
+      id: this.tabRoots[index].id,
+      root: { ...this.tabRoots[index] },
+      chunks: info.chunks.map((entry) => ({ ...entry })),
+      colIds: [...info.colIds],
+      rows: info.rows,
+      cols: info.cols,
+      indexed: info.indexed,
+      layout: {
+        seq: info.layout.seq ? structuredClone(info.layout.seq) : undefined,
+        tombs: info.layout.tombs ? structuredClone(info.layout.tombs) : undefined,
+      },
+      // An indexed tab that this save does not touch keeps the index blob it already points at.
+      indexRef: (!Array.isArray(this.tabRoots[index].chunks) ? this.tabRoots[index].chunks?.index : undefined) as BlobRef | undefined,
+    }));
+    const startForce = new Set(this.forceTabs);
+    const startTitle = this.root.title;
+    const startStamps = structuredClone(this.rootStamps);
+    const startSeen = { ...this.seen };
+    const liveIndexOf = (id: string) => this.tabRoots.findIndex((tab) => tab.id === id);
+    const bodies = new Map<string, ChunkBody>();
+    for (const key of keys) bodies.set(key, this.cache.get(key) as ChunkBody);
     // First every changed chunk gets its row ids (rows added past the end get new ids when formulas are stored by id),
     // so that all ids are known before any formula is converted.
     const idsOf = new Map<string, RowRun[]>();
@@ -1698,109 +1733,193 @@ export class BigSheetStore {
     const appended = new Set<number>();
     for (const key of keys) {
       const [tab, chunk] = key.split(":").map(Number);
-      const body = this.cache.get(key) as ChunkBody;
-      const entry = this.tabs[tab].chunks[chunk];
-      const next = this.tabs[tab].chunks[chunk + 1];
-      if (!next) entry.rowCount = Math.max(entry.rowCount, this.tabs[tab].rows - entry.rowStart);
+      const body = bodies.get(key) as ChunkBody;
+      const info = startTabs[tab];
+      const entry = info.chunks[chunk];
+      const next = info.chunks[chunk + 1];
+      if (!next) entry.rowCount = Math.max(entry.rowCount, info.rows - entry.rowStart);
       const have = rowCountOf(body.rows ?? []);
       const missing = entry.rowCount - have;
       let ids: RowRun[];
       if (this.refsById) {
         if (missing > 0) {
-          const before = concatRuns(...this.tabs[tab].chunks.slice(0, chunk).map((c) => c.runs ?? []), body.rows ?? []);
+          const before = concatRuns(...info.chunks.slice(0, chunk).map((c) => c.runs ?? []), body.rows ?? []);
           const lastId = before.length ? `${before[before.length - 1][0]}.${before[before.length - 1][1] + before[before.length - 1][2] - 1}` : "";
-          const layout = this.tabs[tab].layout;
-          const seq: TabSeq = structuredClone(layout.seq ?? {});
+          const seq: TabSeq = structuredClone(info.layout.seq ?? {});
           (seq.rows ??= { o: {}, d: [] }).o[`${this.idTag}.${this.idCounter}`] = [lastId, this.clock.next()];
-          layout.seq = seq;
+          info.layout.seq = seq;
           appended.add(tab);
+          const live = liveIndexOf(info.id);
+          if (live >= 0) this.tabs[live].layout = { ...this.tabs[live].layout, seq };
         }
         ids = concatRuns(body.rows ?? [], mintRows(this.idTag, this.idCounter, Math.max(0, missing)));
         this.idCounter += Math.max(0, missing);
         body.rows = ids;
-        this.tabs[tab].chunks[chunk] = { ...entry, runs: ids };
+        info.chunks[chunk] = { ...entry, runs: ids };
+        const live = liveIndexOf(info.id);
+        if (live >= 0) {
+          const at = this.tabs[live].chunks.findIndex((item) => item.id === entry.id);
+          if (at >= 0) this.tabs[live].chunks[at] = { ...this.tabs[live].chunks[at], runs: ids, rowCount: entry.rowCount };
+        }
       } else {
         ids = concatRuns(body.rows ?? [], legacyRows(entry.rowStart + have, missing));
       }
       idsOf.set(key, ids);
     }
     for (const tab of appended) {
+      const info = startTabs[tab];
       const head = this.key(tab, 0);
-      const body = await this.load(tab, 0);
-      body.seq = this.tabs[tab].layout.seq;
+      const live = liveIndexOf(info.id);
+      if (live < 0) throw new Error("A worksheet was deleted while this save was starting. Nothing was published; save again.");
+      const body = await this.load(live, 0);
+      body.seq = info.layout.seq;
       if (!keys.includes(head)) {
         keys.push(head);
         sentAt.set(head, this.dirtyAt.get(head));
         idsOf.set(head, concatRuns(body.rows ?? []));
+        bodies.set(head, body);
       }
+    }
+    // Formula contexts for the chunks about to be written, built from the snapshot (not the live tabs,
+    // which another action may have reordered while the head chunks were loading).
+    let contexts: Map<string, RefContext> | undefined;
+    if (this.refsById) {
+      const axes = startTabs.map((info) => {
+        const rows = concatRuns(...info.chunks.map((entry) => entry.runs ?? legacyRows(entry.rowStart, entry.rowCount)));
+        return {
+          id: info.id,
+          name: info.root.name,
+          rows: new RunAxis(rows, info.layout.tombs?.rows),
+          cols: new ArrayAxis(padCols(info.colIds, info.cols), info.layout.tombs?.cols),
+        };
+      });
+      contexts = new Map(startTabs.map((info) => [info.id, { tabs: axes, current: info.id }]));
     }
     for (const key of keys) {
       const [tab, chunk] = key.split(":").map(Number);
-      const body = this.cache.get(key) as ChunkBody;
+      const info = startTabs[tab];
+      const body = bodies.get(key) as ChunkBody;
       if (chunk === 0) {
-        body.rowCount = this.tabs[tab].rows;
-        body.colCount = this.tabs[tab].cols;
+        body.rowCount = info.rows;
+        body.colCount = info.cols;
       }
       const { rows: _rows, cells, ...layout } = body;
       void _rows;
       const stored = writeChunk(
-        { rows: idsOf.get(key) as RowRun[], cells: this.refsById ? this.toStoredCells(tab, cells ?? {}) : (cells ?? {}), layout, hasIds: true },
-        this.tabs[tab].colIds,
+        { rows: idsOf.get(key) as RowRun[], cells: this.refsById ? this.toStoredCells(tab, cells ?? {}, contexts?.get(info.id)) : (cells ?? {}), layout, hasIds: true },
+        info.colIds,
       );
       staged.push(await encryptFrame(await frame(stored)));
       targets.push({ tab, chunk });
     }
     // New refs are known before upload, so a tab's index blob joins the same batch (same signature).
-    const before = this.tabs.map((tab) => [...tab.chunks]);
+    const beforeRefs: { tabId: string; chunkId: string; entry: ChunkEntry }[] = [];
+    const beforeIndexed = new Map<string, boolean>();
     targets.forEach(({ tab, chunk }, i) => {
-      const entry = this.tabs[tab].chunks[chunk];
-      const body = this.cache.get(this.key(tab, chunk)) as ChunkBody;
-      this.tabs[tab].chunks[chunk] = { ...entry, ref: staged[i].ref, cells: Object.keys(body.cells ?? {}).length };
+      const info = startTabs[tab];
+      const old = info.chunks[chunk];
+      const body = bodies.get(this.key(tab, chunk)) as ChunkBody;
+      info.chunks[chunk] = { ...old, ref: staged[i].ref, cells: Object.keys(body.cells ?? {}).length };
+      // Keep the live chunk list pointing at the new blob too, for the next save (matched by chunk id,
+      // because the tab may have moved to another position in the meantime).
+      const live = liveIndexOf(info.id);
+      if (live < 0) return;
+      const at = this.tabs[live].chunks.findIndex((item) => item.id === old.id);
+      if (at < 0) return;
+      beforeRefs.push({ tabId: info.id, chunkId: this.tabs[live].chunks[at].id, entry: { ...this.tabs[live].chunks[at] } });
+      this.tabs[live].chunks[at] = { ...this.tabs[live].chunks[at], ref: staged[i].ref, cells: Object.keys(body.cells ?? {}).length };
     });
-    const touched = [...new Set([...targets.map((t) => t.tab), ...this.forceTabs])].filter((tab) => tab < this.tabs.length);
+    const touched = [...new Set([...targets.map((t) => t.tab), ...startForce])].filter((tab) => tab < startTabs.length);
     // The root is one small event: a chunk list that has grown (each entry now also holds its row ids) moves into an index blob.
     for (const tab of touched) {
-      if (!this.tabs[tab].indexed && JSON.stringify(this.tabs[tab].chunks).length > INDEX_AT_BYTES) this.tabs[tab].indexed = true;
+      const info = startTabs[tab];
+      if (!info.indexed && JSON.stringify(info.chunks).length > INDEX_AT_BYTES) info.indexed = true;
+      const live = liveIndexOf(info.id);
+      if (live >= 0) {
+        beforeIndexed.set(info.id, this.tabs[live].indexed);
+        this.tabs[live].indexed = info.indexed;
+      }
     }
-    const indexOf = new Map<number, number>();
     for (const tab of touched) {
-      if (!this.tabs[tab].indexed) continue;
-      indexOf.set(tab, staged.length);
-      staged.push(await encryptFrame(await frame({ chunks: this.tabs[tab].chunks }, FRAME_TYPE_TAB_INDEX)));
+      const info = startTabs[tab];
+      if (!info.indexed) continue;
+      const stagedIndex = await encryptFrame(await frame({ chunks: info.chunks }, FRAME_TYPE_TAB_INDEX));
+      info.indexRef = stagedIndex.ref;
+      staged.push(stagedIndex);
     }
     let uploaded;
     try {
       uploaded = await uploadStaged(staged, options);
     } catch (error) {
-      before.forEach((chunks, tab) => (this.tabs[tab].chunks = chunks)); // edits stay dirty; try again
-      throw error;
+      // Put back only the entries whose blob refs had been replaced, by id: tab order may have changed meanwhile.
+      for (const saved of beforeRefs) {
+        const live = liveIndexOf(saved.tabId);
+        if (live < 0) continue;
+        const at = this.tabs[live].chunks.findIndex((item) => item.id === saved.chunkId);
+        if (at >= 0) this.tabs[live].chunks[at] = saved.entry;
+      }
+      for (const [tabId, indexed] of beforeIndexed) {
+        const live = liveIndexOf(tabId);
+        if (live >= 0) this.tabs[live].indexed = indexed;
+      }
+      throw error; // edits stay dirty; try again
     }
     const holders = new Set(this.root.servers);
     uploaded.forEach((blob) => blob.servers.forEach((server) => holders.add(server)));
-    const tabRoots = this.tabRoots.map((tab, index) => {
-      if (!touched.includes(index)) return tab;
-      const at = indexOf.get(index);
-      return { ...tab, cols: [...this.tabs[index].colIds], chunks: at === undefined ? [...this.tabs[index].chunks] : { index: uploaded[at].ref } };
-    });
-    const { refs: _inherited, ...rest } = this.root;
-    void _inherited;
-    const { stamps: _stamps, seen: _seen, ...unstamped } = rest;
-    void _stamps;
-    void _seen;
+    // The published root is the snapshot, not whatever the tabs look like after the upload. Anything edited
+    // meanwhile stays dirty and is written by the next save.
+    const tabRoots: RootTab[] = startTabs.map((info) => ({
+      ...info.root,
+      cols: [...info.colIds],
+      chunks: info.indexed ? { index: info.indexRef as BlobRef } : info.chunks.map((entry) => ({ ...entry })),
+    }));
     const root: SheetRootV2 = {
-      ...unstamped,
-      ...(this.byId ? { refs: "id" as const } : {}),
-      ...(Object.keys(this.rootStamps).length > 0 ? { stamps: structuredClone(this.rootStamps) } : {}),
-      ...(Object.keys(this.seen).length > 0 ? { seen: { ...this.seen } } : {}),
-      updatedAt: Date.now(),
-      servers: [...holders],
-      // The tab that was open may have been deleted since.
+      schema: this.root.schema,
+      v: this.root.v,
+      title: startTitle,
       activeSheetId: tabRoots.some((tab) => tab.id === this.root.activeSheetId) ? this.root.activeSheetId : (tabRoots.find((tab) => !tab.hidden) ?? tabRoots[0]).id,
+      createdAt: this.root.createdAt,
+      updatedAt: Date.now(),
+      epoch: this.root.epoch,
+      servers: [...holders],
+      ...(this.byId ? { refs: "id" as const } : {}),
+      ...(Object.keys(startStamps).length > 0 ? { stamps: structuredClone(startStamps) } : {}),
+      ...(Object.keys(startSeen).length > 0 ? { seen: { ...startSeen } } : {}),
       tabs: tabRoots,
     };
+    if (publish) await publish(root);
+    const liveTitle = this.root.title;
+    const liveActive = this.root.activeSheetId;
+    const liveServers = [...this.root.servers];
     Object.assign(this.root, root);
     if (!this.byId) delete this.root.refs; // Object.assign cannot remove a key another store set on the shared object
-    this.tabRoots = root.tabs.map((tab) => ({ ...tab }));
+    const changedDuring = this.changes !== stamp;
+    if (changedDuring) {
+      // Keep the live title, active tab, server list and collaboration bookkeeping: they were edited after this save began.
+      this.root.title = liveTitle;
+      if (this.tabRoots.some((tab) => tab.id === liveActive)) this.root.activeSheetId = liveActive;
+      this.root.servers = [...new Set([...this.root.servers, ...liveServers])];
+    } else {
+      this.tabRoots = root.tabs.map((tab) => ({ ...tab }));
+    }
+    if (changedDuring) {
+      // Live tab metadata (names, order, added or deleted tabs) stays live. For tabs the save wrote, point the
+      // tab roots at the uploaded chunks; a tab whose structure changed meanwhile keeps its live list for the next save.
+      const snapshots = new Map(startTabs.map((info) => [info.id, info]));
+      this.tabRoots = this.tabRoots.map((tab, live) => {
+        const info = snapshots.get(tab.id);
+        if (!info) return tab;
+        const current = this.tabs[live];
+        const sameShape =
+          current.chunks.length === info.chunks.length &&
+          current.chunks.every((entry, i) => entry.id === info.chunks[i].id && entry.rowStart === info.chunks[i].rowStart && entry.rowCount === info.chunks[i].rowCount);
+        return {
+          ...tab,
+          cols: [...current.colIds],
+          chunks: sameShape ? (info.indexed ? { index: info.indexRef as BlobRef } : info.chunks.map((entry) => ({ ...entry }))) : [...current.chunks],
+        };
+      });
+    }
     if (!this.markSaved(stamp)) {
       // Something was edited while the upload ran: only what changed since stays unsaved (the next save uploads just that).
       for (const [key, at] of sentAt) {

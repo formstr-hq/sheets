@@ -1204,24 +1204,28 @@ export function BigSheetView({
       // Someone without servers of their own saves to the servers that already hold the sheet.
       const servers = target.servers.length > 0 ? target.servers : store.root.servers;
       if (servers.length === 0) throw new NoStorageServerError();
-      const next = await store.save({
-        servers,
-        replicas: target.servers.length > 0 ? target.replicas : servers.length,
-        signer: target.signer,
-        fallbackSigner: target.fallbackSigner,
-        onProgress: (event) =>
-          uploadProgress.report({
-            phase: "uploading",
-            message: "Saving your changes…",
-            tabs: [],
-            bytesDone: event.bytesDone,
-            bytesTotal: event.bytesTotal,
-            blobsDone: event.blobsDone,
-            blobsTotal: 0,
-            servers: target.servers,
-          }),
-      });
-      await library.publishBigRoot(entry, next);
+      await store.save(
+        {
+          servers,
+          replicas: target.servers.length > 0 ? target.replicas : servers.length,
+          signer: target.signer,
+          fallbackSigner: target.fallbackSigner,
+          onProgress: (event) =>
+            uploadProgress.report({
+              phase: "uploading",
+              message: "Saving your changes…",
+              tabs: [],
+              bytesDone: event.bytesDone,
+              bytesTotal: event.bytesTotal,
+              blobsDone: event.blobsDone,
+              blobsTotal: 0,
+              servers: target.servers,
+            }),
+        },
+        // Publish before the store counts anything as saved: if no relay takes the root, the edits stay
+        // unsaved (and are retried) instead of silently looking saved on this device.
+        (root) => library.publishBigRoot(entry, root),
+      );
       uploadProgress.dismiss();
       saved = true;
       // Files this save replaced are removed from the servers, signed with the sheet's edit key (no prompt, never blocks).
