@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="960" viewBox="0 0 1320 960" role="img" aria-labelledby="title desc">
+  <title id="title">How Formstr Sheets stores a save, and why tabs were lost</title>
+  <desc id="desc">An encrypted Nostr event holds a root manifest. Each worksheet tab points at encrypted Blossom blobs, one per chunk of rows. A save should snapshot the tabs, upload only changed chunks, build the root from that snapshot, publish it, then mark the save complete. Tabs lost changes when the root was rebuilt from live tab indexes after the upload, or when the store marked itself saved before the relay accepted the root.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5b6470"/>
+    </marker>
+    <marker id="arrowRed" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#d33b3f"/>
+    </marker>
+    <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#23825a"/>
+    </marker>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#111" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect width="1320" height="960" fill="#f5f5f4"/>
+  <text x="40" y="52" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="28" font-weight="700" fill="#111214">Sheets storage: one encrypted root, many encrypted blobs</text>
+  <text x="40" y="80" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="15" fill="#5b6470">Cells live on Blossom. Relays hold only a small encrypted manifest (the “root”). A save is correct only when the published manifest matches the blobs it points at.</text>
+
+  <!-- Panel 1: data store -->
+  <rect x="40" y="110" width="620" height="378" rx="14" fill="#ffffff" stroke="#dddcd9" filter="url(#shadow)"/>
+  <text x="64" y="142" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="650" fill="#111214">1. What is actually stored</text>
+
+  <!-- editor box -->
+  <rect x="64" y="166" width="160" height="88" rx="10" fill="#eef3ff" stroke="#b9c9ef"/>
+  <text x="80" y="194" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="650" fill="#173b7a">Editor / grid</text>
+  <text x="80" y="216" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12" fill="#44546f">cells in memory</text>
+  <text x="80" y="234" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12" fill="#44546f">changed chunks marked dirty</text>
+
+  <line x1="224" y1="210" x2="270" y2="210" stroke="#5b6470" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="232" y="198" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#5b6470">save</text>
+
+  <!-- root event box -->
+  <rect x="276" y="166" width="210" height="286" rx="10" fill="#fff8e8" stroke="#e8cf8f"/>
+  <text x="292" y="194" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="650" fill="#6b4b08">Nostr event · kind 33460</text>
+  <text x="292" y="214" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#6b4b08">d: sheetId   v: 2 or 3</text>
+  <text x="292" y="231" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#6b4b08">content: NIP-44(root JSON)</text>
+  <rect x="288" y="244" width="186" height="188" rx="6" fill="#fffdf7" stroke="#ead9b0"/>
+  <text x="298" y="264" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#3b3427">root = {</text>
+  <text x="306" y="281" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#3b3427">title, servers,</text>
+  <text x="306" y="298" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#3b3427">tabs: [</text>
+  <text x="314" y="315" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#3b3427">{ id: "A",</text>
+  <text x="322" y="332" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#3b3427">chunks: [ref A1,</text>
+  <text x="330" y="349" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#3b3427">ref A2] },</text>
+  <text x="314" y="366" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#3b3427">{ id: "B",</text>
+  <text x="322" y="383" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#3b3427">chunks: [ref B1] },</text>
+  <text x="314" y="400" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#3b3427">{ id: "C", chunks: … }</text>
+  <text x="306" y="418" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#3b3427">] }</text>
+
+  <line x1="486" y1="210" x2="532" y2="210" stroke="#5b6470" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- blossom box -->
+  <rect x="540" y="166" width="96" height="286" rx="10" fill="#eaf7ef" stroke="#b7dfc7"/>
+  <text x="554" y="194" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="650" fill="#135c39">Blossom</text>
+  <text x="554" y="212" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="11" fill="#2d6b4c">servers</text>
+  <rect x="552" y="226" width="72" height="46" rx="7" fill="#d9f0e2" stroke="#8fcba8"/>
+  <text x="562" y="245" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#135c39">blob A1</text>
+  <text x="562" y="261" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#2d6b4c">x = sha256</text>
+  <rect x="552" y="282" width="72" height="46" rx="7" fill="#d9f0e2" stroke="#8fcba8"/>
+  <text x="562" y="301" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#135c39">blob A2</text>
+  <text x="562" y="317" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#2d6b4c">x = sha256</text>
+  <rect x="552" y="338" width="72" height="46" rx="7" fill="#d9f0e2" stroke="#8fcba8"/>
+  <text x="562" y="357" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" fill="#135c39">blob B1</text>
+  <text x="562" y="373" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#2d6b4c">AES-GCM</text>
+  <text x="552" y="408" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#2d6b4c">ref = { x, key,</text>
+  <text x="552" y="423" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#2d6b4c">size, plaintext hash }</text>
+  <text x="64" y="472" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12.5" fill="#5b6470">The root is the manifest. A tab’s chunk list is the only thing that says which blobs belong to that sheet.</text>
+
+  <!-- Panel 2: correct save -->
+  <rect x="680" y="110" width="600" height="378" rx="14" fill="#ffffff" stroke="#dddcd9" filter="url(#shadow)"/>
+  <text x="704" y="142" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="650" fill="#111214">2. A correct save (the snapshot rule)</text>
+
+  <g font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13.5" fill="#22262b">
+    <circle cx="714" cy="180" r="13" fill="#e8f5ee" stroke="#9fd0b5"/><text x="710" y="185" font-size="12" font-weight="700" fill="#135c39">1</text>
+    <text x="738" y="185">A cell edit marks only its chunk dirty.</text>
+
+    <circle cx="714" cy="220" r="13" fill="#e8f5ee" stroke="#9fd0b5"/><text x="710" y="225" font-size="12" font-weight="700" fill="#135c39">2</text>
+    <text x="738" y="225">Save snapshots the tab order and chunk lists NOW.</text>
+
+    <circle cx="714" cy="260" r="13" fill="#e8f5ee" stroke="#9fd0b5"/><text x="710" y="265" font-size="12" font-weight="700" fill="#135c39">3</text>
+    <text x="738" y="265">Only changed chunks are encrypted and uploaded.</text>
+
+    <circle cx="714" cy="300" r="13" fill="#e8f5ee" stroke="#9fd0b5"/><text x="710" y="305" font-size="12" font-weight="700" fill="#135c39">4</text>
+    <text x="738" y="305">The root is built from that snapshot, never from tabs</text>
+    <text x="738" y="323">that were reordered or added while the upload ran.</text>
+
+    <circle cx="714" cy="356" r="13" fill="#e8f5ee" stroke="#9fd0b5"/><text x="710" y="361" font-size="12" font-weight="700" fill="#135c39">5</text>
+    <text x="738" y="361">Publish the root. Only after a relay has it: mark saved.</text>
+
+    <circle cx="714" cy="396" r="13" fill="#e8f5ee" stroke="#9fd0b5"/><text x="710" y="401" font-size="12" font-weight="700" fill="#135c39">6</text>
+    <text x="738" y="401">Blobs the previous root replaced are deleted one save later.</text>
+  </g>
+  <rect x="704" y="432" width="552" height="38" rx="8" fill="#eaf7ef" stroke="#b7dfc7"/>
+  <text x="716" y="456" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12.5" fill="#135c39">Any edit made during the upload stays dirty and is written by the next save.</text>
+
+  <!-- Panel 3: failures -->
+  <rect x="40" y="520" width="1240" height="400" rx="14" fill="#ffffff" stroke="#dddcd9" filter="url(#shadow)"/>
+  <text x="64" y="552" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="18" font-weight="650" fill="#111214">3. Why multi-tab saves were losing changes</text>
+
+  <!-- failure A -->
+  <rect x="64" y="574" width="584" height="322" rx="10" fill="#fff7f6" stroke="#efc3c0"/>
+  <text x="84" y="602" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="650" fill="#a32c2f">A. Tabs changed while the upload was running</text>
+
+  <g font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12.5" fill="#3b3030">
+    <rect x="84" y="618" width="150" height="54" rx="8" fill="#fff" stroke="#e8c7c4"/>
+    <text x="98" y="640" font-weight="650">Save starts</text>
+    <text x="98" y="658" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">A, B, C</text>
+
+    <line x1="234" y1="645" x2="274" y2="645" stroke="#d33b3f" stroke-width="2" marker-end="url(#arrowRed)"/>
+
+    <rect x="278" y="618" width="160" height="54" rx="8" fill="#fff" stroke="#e8c7c4"/>
+    <text x="292" y="640" font-weight="650">Uploading…</text>
+    <text x="292" y="658" font-size="11">changed chunks only</text>
+
+    <line x1="438" y1="645" x2="478" y2="645" stroke="#d33b3f" stroke-width="2" marker-end="url(#arrowRed)"/>
+
+    <rect x="482" y="618" width="146" height="54" rx="8" fill="#fff" stroke="#e8c7c4"/>
+    <text x="496" y="640" font-weight="650">User reorders</text>
+    <text x="496" y="658">adds or deletes a tab</text>
+  </g>
+
+  <text x="84" y="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#7f2a2c">old code after upload:</text>
+  <text x="84" y="719" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#7f2a2c">touched = target tab INDEX + live forceTabs</text>
+  <text x="84" y="738" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" fill="#7f2a2c">root.tabs = live tabRoots (new order)</text>
+
+  <text x="84" y="770" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#3b3030">After the reorder, index 0 is no longer tab A. The root can point A at B’s</text>
+  <text x="84" y="789" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#3b3030">chunks, leave a tab’s edit out, or include a newly added tab with no</text>
+  <text x="84" y="808" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#3b3030">chunk list. Blossom still has all the data — the manifest is wrong.</text>
+  <rect x="84" y="826" width="540" height="50" rx="8" fill="#fff" stroke="#e8c7c4"/>
+  <text x="96" y="846" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="650" fill="#a32c2f">Result: some tabs look saved, others lose the last edit; a tab without</text>
+  <text x="96" y="864" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="650" fill="#a32c2f">a chunk list can make the whole workbook fail to open.</text>
+
+  <!-- failure B -->
+  <rect x="672" y="574" width="584" height="322" rx="10" fill="#fff7f6" stroke="#efc3c0"/>
+  <text x="692" y="602" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="650" fill="#a32c2f">B. “Saved” before the relay accepted the root</text>
+
+  <g font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12.5" fill="#3b3030">
+    <rect x="692" y="618" width="150" height="54" rx="8" fill="#fff" stroke="#e8c7c4"/>
+    <text x="706" y="640" font-weight="650">Upload chunks</text>
+    <text x="706" y="658" font-size="11">new blob refs known</text>
+
+    <line x1="842" y1="645" x2="882" y2="645" stroke="#d33b3f" stroke-width="2" marker-end="url(#arrowRed)"/>
+
+    <rect x="886" y="618" width="156" height="54" rx="8" fill="#fff" stroke="#e8c7c4"/>
+    <text x="900" y="640" font-weight="650">store.markSaved()</text>
+    <text x="900" y="658" font-size="11">dirty chunks cleared</text>
+
+    <line x1="1042" y1="645" x2="1082" y2="645" stroke="#d33b3f" stroke-width="2" marker-end="url(#arrowRed)"/>
+
+    <rect x="1086" y="618" width="150" height="54" rx="8" fill="#fff" stroke="#e8c7c4"/>
+    <text x="1100" y="640" font-weight="650">publish root</text>
+    <text x="1100" y="658" font-size="11">relay is down</text>
+  </g>
+
+  <text x="692" y="700" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#3b3030">The old order was: upload → clear dirty → publish. If publishing failed,</text>
+  <text x="692" y="719" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#3b3030">the UI could still say “Saved”, and the next save saw nothing to write.</text>
+  <text x="692" y="738" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#3b3030">The new chunks existed on Blossom, but no root on a relay pointed at them.</text>
+
+  <rect x="692" y="758" width="540" height="76" rx="8" fill="#fff" stroke="#e8c7c4"/>
+  <text x="704" y="780" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="650" fill="#a32c2f">Result: a save that looked successful was never published. Closing or</text>
+  <text x="704" y="798" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="650" fill="#a32c2f">reloading the sheet brought back the previous version: every tab’s last</text>
+  <text x="704" y="816" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="650" fill="#a32c2f">edit could disappear together, not just one tab’s.</text>
+
+  <!-- fix box -->
+  <rect x="692" y="846" width="540" height="30" rx="8" fill="#eaf7ef" stroke="#b7dfc7"/>
+  <text x="704" y="866" font-family="Inter, ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="650" fill="#135c39">Fix: snapshot the tabs; match uploaded refs by tab/chunk id; publish before markSaved.</text>
+</svg>
