@@ -20,13 +20,9 @@ export const DEFAULT_RELAYS = [
 ];
 
 /**
- * Automatic saving of sheets opened in the editor: a save runs a moment after the last edit, only when
- * something was actually edited. (Sheets too big to open there, which go through the storage servers and the
- * signer, still save only when the user presses Save.) Ctrl+S saves at once. Set to false to turn it off.
+ * How long after the last edit a sheet saves itself, when auto save is on (experimental, off by default; see
+ * lib/autosave.ts). Ctrl+S saves at once.
  */
-export const AUTOSAVE_ENABLED = true;
-
-/** How long after the last edit a sheet saves itself (every sheet, small or big). Ctrl+S saves at once. */
 export const AUTOSAVE_DELAY_MS = 30_000;
 
 /**

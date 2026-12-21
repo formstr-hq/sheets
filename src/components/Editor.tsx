@@ -21,9 +21,12 @@ import {
   RefreshCw,
   Save,
   Share2,
+  ToggleLeft,
+  ToggleRight,
   Trash2,
 } from "lucide-react";
-import { AUTOSAVE_DELAY_MS, AUTOSAVE_ENABLED } from "../lib/constants";
+import { AUTOSAVE_DELAY_MS } from "../lib/constants";
+import { autosaveEnabled, onAutosaveChange, setAutosaveEnabled } from "../lib/autosave";
 import type { BigSheetStore } from "../lib/v2/bigSheet";
 import { NoStorageServerError, OPEN_MAX_CELLS, SheetTooLargeToOpenError, type SheetRootV2, type SheetSize } from "../lib/v2/root";
 import { BigSheetView, type BigFileHandle, type BigStatus } from "./BigSheetView";
@@ -146,7 +149,7 @@ function saveLabel(state: SaveState, lastSavedAt?: number): string {
     case "draft":
       return "Not saved yet";
     case "unsaved":
-      return AUTOSAVE_ENABLED ? "Unsaved changes" : "Unsaved changes - press Ctrl+S to save";
+      return autosaveEnabled() ? "Unsaved changes" : "Unsaved changes - press Ctrl+S to save";
     case "offline":
       return "Saved locally";
     case "readonly":
@@ -234,6 +237,7 @@ export function Editor() {
   }, [bigStatus]);
   const bigShown: BigStatus | "loaded" = bigStatus === "saved" && justLoaded ? "loaded" : bigStatus;
   const [saveState, setSaveState] = useState<SaveState>("idle");
+  const [autosave, setAutosave] = useState(autosaveEnabled);
   const saveStateRef = useRef<SaveState>("idle");
   const [lastSavedAt, setLastSavedAt] = useState<number | undefined>(undefined);
   const [dirty, setDirty] = useState(false);
@@ -273,6 +277,7 @@ export function Editor() {
   const runCheckRef = useRef<() => Promise<void>>(async () => {});
   const saveNowRef = useRef<(explicit?: boolean) => Promise<void>>(async () => {});
   const scheduleSaveRef = useRef<() => void>(() => {});
+  const keepDraftRef = useRef<() => Promise<void>>(async () => {});
   const askedForServerRef = useRef(false);
   const authPubkeyRef = useRef(auth.pubkey);
   authPubkeyRef.current = auth.pubkey;
@@ -308,6 +313,21 @@ export function Editor() {
     }
     updateSaveState("unsaved");
   }, [updateSaveState]);
+
+  /**
+   * Auto save off: keeps unsaved edits on this device only (a file's recovery copy, a cloud sheet's draft), offered
+   * again when the sheet reopens. Nothing is uploaded or written to a file.
+   */
+  const keepDraft = useCallback(async () => {
+    const currentEntry = entryRef.current;
+    const currentDoc = documentRef.current;
+    // A big file on disk stores its edits by itself.
+    if (!currentEntry || currentEntry.file?.big || !canWrite(currentEntry) || !currentDoc || !dirtyRef.current) return;
+    const kept = await buildCurrentWorkbook(currentDoc, Date.now());
+    documentRef.current = kept;
+    saveDocCache(currentEntry, kept, { pending: true });
+  }, [buildCurrentWorkbook]);
+  keepDraftRef.current = keepDraft;
 
   /**
    * Saves the sheet. A cloud sheet uploads. A file on this computer is written to its file only when the user
@@ -676,18 +696,30 @@ export function Editor() {
   const scheduleSave = useCallback(() => {
     if (!entryRef.current || !canWrite(entryRef.current)) return;
     updateSaveState("unsaved");
-    // With autosave off a change only marks the sheet unsaved; the user saves explicitly.
-    if (!AUTOSAVE_ENABLED) return;
+    // With auto save off nothing is uploaded until the user saves, but the edits still go to a copy on this
+    // device soon after (a file's recovery copy, a cloud sheet's draft), so a crash doesn't lose them.
+    const upload = autosaveEnabled();
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(
       () => {
         saveTimerRef.current = null;
-        void saveNowRef.current();
+        void (upload ? saveNowRef.current() : keepDraftRef.current());
       },
-      entryRef.current.file ? FILE_RECOVERY_DELAY_MS : AUTOSAVE_DELAY_MS,
+      upload && !entryRef.current.file ? AUTOSAVE_DELAY_MS : FILE_RECOVERY_DELAY_MS,
     );
   }, [updateSaveState]);
   scheduleSaveRef.current = scheduleSave;
+
+  // Auto save switched in the menu: pending edits are rescheduled the new way (an upload soon, or only a draft
+  // on this device).
+  useEffect(
+    () =>
+      onAutosaveChange((on) => {
+        setAutosave(on);
+        if (dirtyRef.current) scheduleSaveRef.current();
+      }),
+    [],
+  );
 
   /** The grid has (or no longer has) unsaved changes. */
   const handleGridDirty = useCallback(
@@ -835,7 +867,7 @@ export function Editor() {
         saveAfterRefreshRef.current = false;
         if (!confirmed) {
           if (dirtyRef.current) updateSaveState("offline");
-        } else if (!conflictRef.current && (waiting || dirtyRef.current) && AUTOSAVE_ENABLED && canWrite(checking)) {
+        } else if (!conflictRef.current && (waiting || dirtyRef.current) && autosaveEnabled() && canWrite(checking)) {
           window.setTimeout(() => void saveNowRef.current(), 600);
         }
       }
@@ -921,7 +953,7 @@ export function Editor() {
       if (currentEntry.file) void checkOutsideRef.current();
     };
     const saveIfPending = (pending: boolean) => {
-      if (AUTOSAVE_ENABLED && pending && canWrite(currentEntry)) {
+      if (autosaveEnabled() && pending && canWrite(currentEntry)) {
         window.setTimeout(() => void saveNowRef.current(), 1200);
       }
     };
@@ -1014,10 +1046,11 @@ export function Editor() {
       event.returnValue = "";
     };
     const onVisibility = () => {
-      if (AUTOSAVE_ENABLED && document.visibilityState === "hidden" && dirtyRef.current) void saveNowRef.current();
+      if (document.visibilityState !== "hidden" || !dirtyRef.current) return;
+      void (autosaveEnabled() ? saveNowRef.current() : keepDraftRef.current());
     };
     const onOnline = () => {
-      if (AUTOSAVE_ENABLED && saveStateRef.current === "offline" && dirtyRef.current) void saveNowRef.current();
+      if (autosaveEnabled() && saveStateRef.current === "offline" && dirtyRef.current) void saveNowRef.current();
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
@@ -1051,7 +1084,7 @@ export function Editor() {
         // Uploading needs a checked sheet with no newer version waiting for a choice; a file on this computer is
         // saved only by the user. Either way the edits are kept on this device, and offered again on reopening.
         const upload =
-          AUTOSAVE_ENABLED && !currentEntry.file && verifiedRef.current && !refreshingRef.current && !conflictRef.current;
+          autosaveEnabled() && !currentEntry.file && verifiedRef.current && !refreshingRef.current && !conflictRef.current;
         void buildCurrentWorkbook(currentDoc, Date.now()).then((built) => {
           if (upload) void library.saveDocument(currentEntry, built).catch(() => {});
           else saveDocCache(currentEntry, built, { pending: true });
@@ -1204,7 +1237,7 @@ export function Editor() {
             className="icon-btn"
             onClick={() => {
               if (
-                !AUTOSAVE_ENABLED &&
+                !autosaveEnabled() &&
                 dirtyRef.current &&
                 !window.confirm("You have unsaved changes. Leave without saving? (They stay as a local draft on this device.)")
               ) {
@@ -1321,6 +1354,27 @@ export function Editor() {
                   onClick={() => {
                     close();
                     void saveNow(true);
+                  }}
+                />
+                <MenuItem
+                  icon={autosave ? <ToggleRight size={15} /> : <ToggleLeft size={15} />}
+                  label={
+                    <>
+                      Auto save <span className="badge badge-muted">Experimental</span>
+                    </>
+                  }
+                  shortcut={autosave ? "On" : "Off"}
+                  active={autosave}
+                  disabled={!canEdit}
+                  onClick={() => {
+                    close();
+                    setAutosaveEnabled(!autosave);
+                    toast(
+                      autosave
+                        ? "Auto save is off. Press Ctrl+S (or Save) to save."
+                        : "Auto save is on (experimental): sheets save themselves a moment after you edit.",
+                      "info",
+                    );
                   }}
                 />
                 {entry.file && (

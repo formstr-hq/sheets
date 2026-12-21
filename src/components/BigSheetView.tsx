@@ -4,7 +4,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { addBorder, columnName, Grid, type BorderType, type GridData, type Selection } from "@formstr/sheets-grid";
 import { AlertTriangle, Loader2, Save } from "lucide-react";
-import { AUTOSAVE_DELAY_MS, AUTOSAVE_ENABLED, BIG_SHEET_EDITING } from "../lib/constants";
+import { AUTOSAVE_DELAY_MS, BIG_SHEET_EDITING } from "../lib/constants";
+import { autosaveEnabled, onAutosaveChange } from "../lib/autosave";
 
 import { BigSheetStore } from "../lib/v2/bigSheet";
 import { sortArea } from "../lib/v2/bigSort";
@@ -1519,17 +1520,20 @@ export function BigSheetView({
   const saveSoonTimer = useRef(0);
   saveSoonRef.current = () => {
     window.clearTimeout(saveSoonTimer.current);
+    // With auto save off, tab and title changes travel with the user's next save like every other edit.
+    if (!localFile && !autosaveEnabled()) return;
     saveSoonTimer.current = window.setTimeout(() => void save(true), 1500);
   };
 
   // Autosave: a while after the last real edit the changes are saved (only when something was edited).
   // Each save uploads the changed chunks and asks the signer, hence the longer wait than for small sheets.
   autosaveRef.current = () => {
-    if (host || !canEdit || !AUTOSAVE_ENABLED) return;
+    // A file on this computer keeps its checkpoint (edits stored on this device, not the file) either way.
+    if (host || !canEdit || (!localFile && !autosaveEnabled())) return;
     if (autosaveTimer.current) window.clearTimeout(autosaveTimer.current);
     autosaveTimer.current = window.setTimeout(() => {
       autosaveTimer.current = null;
-      void save(true);
+      if (localFile || autosaveEnabled()) void save(true);
     }, localFile ? LOCAL_CHECKPOINT_MS : AUTOSAVE_DELAY_MS);
   };
   // What the sheet is doing right now, for the status chip: saving first, then downloading rows, then waiting to be saved.
@@ -1555,12 +1559,16 @@ export function BigSheetView({
     autosaveSeen.current = store.changeCount;
     if (store.hasChanges) autosaveRef.current();
   }, [version, store]);
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    // Auto save switched on in the menu: edits already waiting are saved soon.
+    const off = onAutosaveChange((on) => {
+      if (on && store.hasChanges) autosaveRef.current();
+    });
+    return () => {
+      off();
       if (autosaveTimer.current) window.clearTimeout(autosaveTimer.current);
-    },
-    [],
-  );
+    };
+  }, [store]);
 
   useEffect(() => {
     if (host || localFile) return; // the editor around a small sheet, or a file on disk, handles Ctrl+S
