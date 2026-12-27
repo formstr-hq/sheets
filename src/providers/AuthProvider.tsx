@@ -8,14 +8,14 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { nip19, SimplePool } from "nostr-tools";
-import { encryptSecretKey } from "@formstr/signer";
+import { SimplePool } from "nostr-tools";
 import type { AndroidSignerAppInfo, Signer as FormstrSigner, StoredAccount } from "@formstr/signer";
 import { DEFAULT_RELAYS } from "../lib/constants";
 import { fetchUserRelays } from "../lib/nostr";
 import { nip55Available, signerInstance } from "../lib/signerInstance";
 import { setLocalRelayRelays } from "../lib/localRelay";
 import { mergeRelays, toNpub } from "../lib/utils";
+import { toNcryptsec } from "../lib/secretKey";
 
 const NIP46_PERMS = ["get_public_key", "sign_event", "nip44_encrypt", "nip44_decrypt"];
 
@@ -140,9 +140,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const importNsec = useCallback(
     async (nsec: string, passphrase: string) => {
-      const decoded = nip19.decode(nsec.trim());
-      if (decoded.type !== "nsec") throw new Error("Enter a valid nsec private key.");
-      const ncryptsec = encryptSecretKey(decoded.data, passphrase);
+      const ncryptsec = toNcryptsec(nsec, passphrase);
       await signerInstance.loginWithNcryptsec(ncryptsec, passphrase);
       sync();
     },

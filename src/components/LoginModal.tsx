@@ -21,6 +21,7 @@ import { useToast } from "../providers/ToastProvider";
 import { cx, downloadText, shortNpub } from "../lib/utils";
 import { extensionLoginAvailable } from "../lib/platform";
 import { nip55Available } from "../lib/signerInstance";
+import { isNcryptsec } from "../lib/secretKey";
 
 type Mode = "extension" | "create" | "existing" | "bunker" | "backup";
 
@@ -114,7 +115,10 @@ export function LoginModal({ open, onClose }: { open: boolean; onClose: () => vo
 
   const importKey = () =>
     run(async () => {
-      if (passphrase.length < 8) throw new Error("Use at least 8 characters for your passphrase.");
+      // An ncryptsec keeps the passphrase it was made with, so only a new
+      // passphrase for an nsec needs the length check.
+      if (!isNcryptsec(nsec) && passphrase.length < 8)
+        throw new Error("Use at least 8 characters for your passphrase.");
       await auth.importNsec(nsec, passphrase);
       toast("Signed in with your existing key.", "success");
       onClose();
@@ -417,17 +421,17 @@ export function LoginModal({ open, onClose }: { open: boolean; onClose: () => vo
           {mode === "existing" && (
             <div className="login-form">
               <p className="form-note">
-                Import an nsec. It is encrypted with your passphrase and saved on
-                this device — never sent anywhere.
+                Import an nsec or ncryptsec. It is kept encrypted with your
+                passphrase on this device — never sent anywhere.
               </p>
               <label className="field">
-                <span className="field-label">Private key (nsec)</span>
+                <span className="field-label">Private key (nsec or ncryptsec)</span>
                 <div className="input-wrap">
                   <input
                     type={showSecret ? "text" : "password"}
                     value={nsec}
                     autoComplete="off"
-                    placeholder="nsec1…"
+                    placeholder="nsec1… or ncryptsec1…"
                     onChange={(event) => setNsec(event.target.value)}
                   />
                   <button
@@ -441,12 +445,16 @@ export function LoginModal({ open, onClose }: { open: boolean; onClose: () => vo
                 </div>
               </label>
               <label className="field">
-                <span className="field-label">Passphrase for this device</span>
+                <span className="field-label">
+                  {isNcryptsec(nsec) ? "Passphrase for this key" : "Passphrase for this device"}
+                </span>
                 <input
                   type={showSecret ? "text" : "password"}
                   value={passphrase}
                   autoComplete="new-password"
-                  placeholder="At least 8 characters"
+                  placeholder={
+                    isNcryptsec(nsec) ? "The passphrase it was encrypted with" : "At least 8 characters"
+                  }
                   onChange={(event) => setPassphrase(event.target.value)}
                 />
               </label>
