@@ -317,7 +317,7 @@ function parseTime(source: string): number | null {
 
 // ---- lookup ------------------------------------------------------------------------------------
 
-const wildcard = (pattern: string) =>
+export const wildcard = (pattern: string) =>
   new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/~?\*/g, (m) => (m === "~*" ? "\\*" : ".*")).replace(/~?\?/g, (m) => (m === "~?" ? "\\?" : "."))}$`, "i");
 
 function xmatch(needle: Scalar | FormulaError, haystack: (Scalar | FormulaError)[], mode: number, reverse: boolean): number {

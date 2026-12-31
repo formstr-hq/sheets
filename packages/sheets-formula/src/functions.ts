@@ -6,6 +6,7 @@ import * as formulajs from "@formulajs/formulajs";
 import { isArray, isError, toBoolean, toNumber } from "./coerce";
 import type { Context } from "./evaluate";
 import { BOND_FUNCTIONS } from "./bonds";
+import { criteriaFunctions } from "./criteria";
 import { EXTRA, UPPERCASE_RESULTS } from "./extras";
 import { parse } from "./parser";
 import { columnName } from "./refs";
@@ -262,7 +263,7 @@ const OWN: Record<string, (args: (Value | undefined)[], ctx: Context) => Value> 
   },
 };
 
-Object.assign(OWN, EXTRA, BOND_FUNCTIONS, {
+Object.assign(OWN, EXTRA, BOND_FUNCTIONS, criteriaFunctions((name, args, ctx) => callFunction(name, args, ctx, true)), {
   // T.DIST accepts any x; formulajs rejects 0. The cumulative form comes from the right tail.
   "T.DIST"(args: (Value | undefined)[], ctx: Context): Value {
     const x = toNumber(scalar(args[0] ?? null));
